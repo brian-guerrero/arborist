@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 using Arborist.CLI.Cli;
 using Arborist.CLI.Config;
 using Arborist.CLI.Prune;
@@ -41,32 +43,26 @@ internal sealed class PruneRow
 
     public bool Locked => Tree?.Locked ?? false;
 
-    public override string ToString()
+    /// <summary>The label, by priority: a narrow terminal drops the path, then the slug, then
+    /// trims the branch. Counts and LOCKED always stay.</summary>
+    public List<Segment> Segments()
     {
         if (Tree is { } tree)
         {
-            string badges = string.Empty;
-            if (tree.Ahead > 0)
-            {
-                badges += $" ↑{tree.Ahead}";
-            }
-
-            if (tree.Behind > 0)
-            {
-                badges += $" ↓{tree.Behind}";
-            }
-
-            if (tree.DirtyFiles > 0)
-            {
-                badges += $" ●{tree.DirtyFiles}";
-            }
-
-            string reason = tree.Reason.Length > 0 ? $"  [{tree.Reason}]" : string.Empty;
-            string locked = tree.Locked ? "  LOCKED" : string.Empty;
-            return $"  {tree.Repo}  {tree.Branch}{badges}{reason}{locked}  {tree.Path}";
+            return
+            [
+                new("  "),
+                new(tree.Repo, Fit.Name),
+                new($"  {tree.Branch}", Fit.Trim),
+                new(tree.Ahead > 0 ? $" ↑{tree.Ahead}" : string.Empty, Color: "cyan"),
+                new(tree.Behind > 0 ? $" ↓{tree.Behind}" : string.Empty, Color: "cyan"),
+                new(tree.DirtyFiles > 0 ? $" ●{tree.DirtyFiles}" : string.Empty, Color: "yellow"),
+                new(tree.Reason.Length > 0 ? $"  [{tree.Reason}]" : string.Empty, Fit.DropLast),
+                new(tree.Locked ? "  LOCKED" : string.Empty, Color: "red"),
+                new($"  {tree.Path}", Fit.DropFirst),
+            ];
         }
 
-        string slug = string.IsNullOrWhiteSpace(Slug) ? string.Empty : $"  ({Slug})";
         int tickable = Children.Count(c => !c.Locked);
         int ticked = Children.Count(c => c.Ticked);
         string state = Children.Count == 0
@@ -74,14 +70,22 @@ internal sealed class PruneRow
             : tickable == 0
                 ? "nothing removable"
                 : $"{ticked}/{tickable} ticked";
-        return $"{GroveName}{slug}  [{state}]";
+        return
+        [
+            new(GroveName, Fit.Name),
+            new(string.IsNullOrWhiteSpace(Slug) ? string.Empty : $"  ({Slug})", Fit.DropSecond),
+            new($"  [{state}]"),
+        ];
     }
+
+    public override string ToString() => Tree?.Repo ?? GroveName;
 }
 
 /// <summary>
 /// The prune review (AC-Q8): every grove and every tree in the forest, tickable individually or
 /// grove by grove. Dirty and unpushed trees are listed but locked, with the reason and the unlock
-/// hint shown for the selected row. Removal always needs the typed confirmation; a double-click
+/// hint shown for the selected row. The view opens at once and evaluates the trees in the
+/// background; nothing can be ticked or accepted until every check has finished. Removal always needs the typed confirmation; a double-click
 /// only reaches the confirm step. Returns the approved tree paths, or null when cancelled.
 ///
 /// The list itself never takes focus: the hosting root owns every key, and pointer presses run
@@ -93,14 +97,19 @@ internal static class PruneReview
     private const int DoubleClickMs = 500;
 
     public static HashSet<string>? Show(
-        List<PruneGroveModel> groves,
+        Func<Action<int, int>, List<PruneGroveModel>> load,
         bool dryRun,
         CliOptions options,
         ArboristConfig config)
     {
         bool mouse = ArbUi.MouseEnabled(options, config);
-        List<PruneRow> rows = BuildRows(groves);
-        PreTickSafeCandidates(rows);
+        ViewLayout layout = new(ArbUi.ColorEnabled(options));
+        List<PruneRow> rows = [];
+        bool loading = true;
+        bool started = false;
+        int checkedTrees = 0;
+        int totalTrees = 0;
+        ExceptionDispatchInfo? loadError = null;
 
         while (true)
         {
@@ -108,11 +117,10 @@ internal static class PruneReview
             State<bool> stop = new(false);
             bool accepted = false;
 
-            SelectionList<PruneRow> list = new();
-            foreach (PruneRow row in rows)
+            SelectionList<PruneRow> list = new()
             {
-                list.AddItem(row, isChecked: IsTicked(row));
-            }
+                ItemTemplate = layout.RowTemplate<PruneRow>(prefix: 4, r => r.Segments()),
+            };
 
             int FirstTreeRow()
             {
@@ -127,10 +135,26 @@ internal static class PruneReview
                 return 0;
             }
 
-            list.SelectedIndex = FirstTreeRow();
+            void FillList()
+            {
+                foreach (PruneRow row in rows)
+                {
+                    list.AddItem(row, isChecked: IsTicked(row));
+                }
+
+                if (rows.Count > 0)
+                {
+                    list.SelectedIndex = FirstTreeRow();
+                }
+            }
+
+            FillList();
 
             void Sync(PruneRow row)
-                => list.Checked[row.FlatIndex] = IsTicked(row);
+            {
+                list.Checked[row.FlatIndex] = IsTicked(row);
+                layout.Changed();
+            }
 
             void ToggleAt(int index)
             {
@@ -250,6 +274,13 @@ internal static class PruneReview
                         return;
                     }
 
+                    if (e.Char is '?')
+                    {
+                        layout.ToggleAllKeys();
+                        e.Handled = true;
+                        return;
+                    }
+
                     // The VT decoder reports a typed space as plain text, not TerminalKey.Space.
                     if (e.Char == ' ' || e.Key is TerminalKey.Space or TerminalKey.Enter)
                     {
@@ -339,7 +370,7 @@ internal static class PruneReview
                     // Map the click to a list row. Pointer presses run here in the preview
                     // phase, before the list could toggle a row itself; the click is always
                     // swallowed and applied through ToggleAt so grove rows and locks behave.
-                    int? row = RowAt(list, e.UiX, e.UiY);
+                    int? row = ViewLayout.RowAt(list, list.Scroll, list.Items.Count, e.UiX, e.UiY);
                     if (row is int index)
                     {
                         list.SelectedIndex = index;
@@ -352,19 +383,84 @@ internal static class PruneReview
                     }
                 },
             };
-            root.Content(
-                new Group(dryRun ? "Prune review (dry run)" : "Prune review")
-                    .Padding(1)
-                    .Content(
-                        new VStack(
-                            new TextBlock(
-                                "Tick the trees to remove. Ticking a grove ticks all its removable trees; a grove folder is deleted when its last tree goes."),
-                            list,
-                            new TextBlock(() => SummaryLine(rows)),
-                            new TextBlock(() => DetailLine(rows, list.SelectedIndex)))
-                        .Spacing(1)));
+            root.Content(layout.Frame(
+                dryRun ? "Prune review (dry run)" : "Prune review",
+                () => loading
+                    ? ViewLayout.Wrap($"{ArbUi.SpinnerFrame()} Checking trees for work that is not merged or pushed: {checkedTrees}/{totalTrees}", layout.Width)
+                    : layout.Roomy
+                        ? ViewLayout.Wrap("Tick the trees to remove. Ticking a grove ticks all its removable trees; a grove folder is deleted when its last tree goes.", layout.Width)
+                        : ViewLayout.Wrap(SummaryLine(rows), layout.Width),
+                list,
+                list.Scroll,
+                () => list.SelectedIndex,
+                () => loading
+                    ? ["Esc cancels"]
+                    :
+                    [
+                        .. layout.Detail(
+                            DetailLine(rows, list.SelectedIndex),
+                            rows.Select((_, i) => DetailLine(rows, i)),
+                            keepEnd: (uint)list.SelectedIndex < (uint)rows.Count && rows[list.SelectedIndex].Tree is not { Locked: true }),
+                        .. layout.Roomy ? ViewLayout.Wrap(SummaryLine(rows), layout.Width) : [],
+                        .. layout.Keys(
+                            ["Space ticks", "a review", "Esc cancels"],
+                            ["Enter or the box also ticks", "g ticks a grove", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"]),
+                    ]));
 
-            ArbUi.Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
+            TerminalLoopResult Update()
+            {
+                if (!started && root.App is { } app)
+                {
+                    started = true;
+                    StartLoad(app);
+                }
+
+                if (loading)
+                {
+                    ArbUi.AnimateSpinner(layout);
+                }
+
+                return stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue;
+            }
+
+            void StartLoad(TerminalApp app)
+            {
+                _ = Task.Run(() =>
+                {
+                    List<PruneGroveModel> loaded = [];
+                    try
+                    {
+                        loaded = load((done, total) => app.Post(() =>
+                        {
+                            checkedTrees = Math.Max(checkedTrees, done);
+                            totalTrees = total;
+                            layout.Changed();
+                        }));
+                    }
+                    catch (Exception error)
+                    {
+                        loadError = ExceptionDispatchInfo.Capture(error);
+                    }
+
+                    app.Post(() =>
+                    {
+                        if (loadError is not null)
+                        {
+                            stop.Value = true;
+                            return;
+                        }
+
+                        rows = BuildRows(loaded);
+                        PreTickSafeCandidates(rows);
+                        FillList();
+                        loading = false;
+                        layout.Changed();
+                    });
+                });
+            }
+
+            ArbUi.Run(root, layout, Update, mouse);
+            loadError?.Throw();
 
             if (!accepted)
             {
@@ -405,24 +501,6 @@ internal static class PruneReview
 
             // Back: return to the review with the ticks kept.
         }
-    }
-
-    /// <summary>The list row under a screen coordinate, or null when the point is outside it.</summary>
-    private static int? RowAt(SelectionList<PruneRow> list, int x, int y)
-    {
-        if (list.Bounds.Width <= 0 || list.Bounds.Height <= 0)
-        {
-            return null;
-        }
-
-        if (x < list.Bounds.X || x >= list.Bounds.X + list.Bounds.Width
-            || y < list.Bounds.Y || y >= list.Bounds.Y + list.Bounds.Height)
-        {
-            return null;
-        }
-
-        int index = list.Scroll.OffsetY + (y - list.Bounds.Y);
-        return (uint)index < (uint)list.Items.Count ? index : null;
     }
 
     /// <summary>True when the click landed on the row's checkbox glyph (the marker and check
@@ -496,7 +574,7 @@ internal static class PruneReview
     {
         int ticked = rows.Count(r => !r.IsGrove && r.Ticked);
         int locked = rows.Count(r => !r.IsGrove && r.Locked);
-        return $"{ticked} tree(s) ticked · {locked} locked · Space/Enter or the box ticks · g ticks a grove · Ctrl+A all · Ctrl+N invert · a review · Esc or Ctrl+C cancels";
+        return $"{ticked} tree(s) ticked · {locked} locked";
     }
 
     private static string DetailLine(List<PruneRow> rows, int selectedIndex)

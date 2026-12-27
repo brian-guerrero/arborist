@@ -65,6 +65,10 @@ internal static class ArbUi
     public static bool MouseEnabled(CliOptions options, ArboristConfig config)
         => IsInteractive && !options.Has("--no-mouse") && config.Ui.Mouse;
 
+    /// <summary>State colors in the views; --no-color and NO_COLOR turn them off.</summary>
+    public static bool ColorEnabled(CliOptions options)
+        => !options.Has("--no-color") && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"));
+
     /// <summary>True when an interactive view may replace a missing argument.</summary>
     public static bool CanPrompt(CliOptions options)
         => IsInteractive && !options.Json;
@@ -81,8 +85,20 @@ internal static class ArbUi
     /// host's finally block disposes it, which restores the terminal on exit, error, or Ctrl+C
     /// instead of dying in raw mode.
     /// </summary>
-    internal static void Run(Visual root, Func<TerminalLoopResult> onUpdate, bool mouse)
+    internal static void Run(Visual root, ViewLayout layout, Func<TerminalLoopResult> update, bool mouse)
     {
+        // Background git reads block pool threads while their output is read on others. The
+        // pool grows by about one thread at a time, which would stall the first refresh.
+        ThreadPool.GetMinThreads(out int workers, out int completion);
+        ThreadPool.SetMinThreads(Math.Max(workers, 48), completion);
+
+        // The update callback runs every frame, so a resized terminal is re-laid out right away.
+        TerminalLoopResult onUpdate()
+        {
+            layout.Tick();
+            return update();
+        }
+
         // AC-Q7: re-apply the pre-view termios settings no matter how the view ends. The views
         // switch the tty to raw mode; a leak in the library's scope cleanup would leave the
         // user's shell unable to echo typed characters, so this net restores it unconditionally.
@@ -158,6 +174,24 @@ internal static class ArbUi
         }
     }
 
+    private const string SpinnerGlyphs = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+    private const int SpinnerMs = 120;
+    private static long s_spinnerStep;
+
+    internal static char SpinnerFrame()
+        => SpinnerGlyphs[(int)(Environment.TickCount64 / SpinnerMs % SpinnerGlyphs.Length)];
+
+    /// <summary>Called once per frame while work runs; re-renders only when the glyph moves on.</summary>
+    internal static void AnimateSpinner(ViewLayout layout)
+    {
+        long step = Environment.TickCount64 / SpinnerMs;
+        if (step != s_spinnerStep)
+        {
+            s_spinnerStep = step;
+            layout.Changed();
+        }
+    }
+
     private static void TryStopInputWorker()
     {
         try
@@ -213,6 +247,7 @@ internal static class ArbUi
             return ticked;
         }
 
+        ViewLayout layout = new(ColorEnabled(options));
         ArbInputRoot root = new()
         {
             KeyHandler = e =>
@@ -233,6 +268,11 @@ internal static class ArbUi
                         e.Handled = true;
                     }
                 }
+                else if (e.Char is '?')
+                {
+                    layout.ToggleAllKeys();
+                    e.Handled = true;
+                }
                 else if (e.Char is 'a' or 'A' && Ticked() > 0)
                 {
                     accepted = true;
@@ -240,17 +280,17 @@ internal static class ArbUi
                 }
             },
         };
-        root.Content(
-            new Group("Select repositories for the new grove")
-                .Padding(1)
-                .Content(
-                    new VStack(
-                        new TextBlock("Tick the repositories to include:"),
-                        list,
-                        new TextBlock(() => $"{Ticked()} of {repos.Count} ticked · Space/Enter/click ticks · Ctrl+A all · Ctrl+N invert · a accepts · Esc or Ctrl+C cancels"))
-                    .Spacing(1)));
+        root.Content(layout.Frame(
+            "Select repositories for the new grove",
+            () => ViewLayout.Wrap($"Tick the repositories to include: {Ticked()} of {repos.Count} ticked", layout.Width),
+            list,
+            list.Scroll,
+            () => list.SelectedIndex,
+            () => layout.Keys(
+                ["Space ticks", "a accepts", "Esc cancels"],
+                ["Enter or click also ticks", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"])));
 
-        Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
+        Run(root, layout, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
 
         if (!accepted)
         {
@@ -309,13 +349,10 @@ internal static class ArbUi
             },
         };
 
-        List<Visual> content = lines.Select(line => (Visual)new TextBlock(line)).ToList();
-        root.Content(
-            new Group(title)
-                .Padding(1)
-                .Content(new VStack([.. content]).Spacing(1)));
+        ViewLayout layout = new();
+        root.Content(layout.Message(title, lines));
 
-        Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
+        Run(root, layout, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
         if (cancelled)
         {
             return ConfirmResult.Cancelled;

@@ -162,10 +162,12 @@ internal static class StatusCommands
         {
             string groveName = pair.Key.Grove;
             string repoName = pair.Key.Repo;
-            if (pair.Value.Wait(150) && pair.Value.Result is not null
-                && byKey.TryGetValue($"{groveName}\0{repoName}", out TreeStatus? status))
+            if (pair.Value.Wait(150))
             {
-                status.Pr = pair.Value.Result;
+                if (byKey.TryGetValue($"{groveName}\0{repoName}", out TreeStatus? status))
+                {
+                    status.Pr = pair.Value.Result;
+                }
             }
             else
             {
@@ -185,18 +187,12 @@ internal static class StatusCommands
                 .Select(r => byKey[$"{grove.Name}\0{r}"])
                 .ToList();
 
-            string state = trees.Count == 0 || trees.All(t => t.State == "missing")
-                ? "missing"
-                : trees.Any(t => t.State == "missing")
-                    ? "partial"
-                    : "active";
-
             return new GroveStatus
             {
                 Name = grove.Name,
                 Slug = grove.Slug,
                 Path = grovePath,
-                State = state,
+                State = GroveState(trees),
                 Trees = trees,
             };
         }).ToList();
@@ -209,7 +205,15 @@ internal static class StatusCommands
         };
     }
 
-    private static TreeStatus BuildTree(
+    internal static string GroveState(IReadOnlyCollection<TreeStatus> trees)
+        => trees.Count == 0 || trees.All(t => t.State == "missing")
+            ? "missing"
+            : trees.Any(t => t.State == "missing")
+                ? "partial"
+                : "active";
+
+    /// <summary>Reads one tree from live git. Safe to call from several threads at once.</summary>
+    internal static TreeStatus BuildTree(
         ForestDocument document,
         ArboristConfig config,
         GroveEntry grove,
@@ -222,7 +226,11 @@ internal static class StatusCommands
         TreeInfo? info = GitCli.ReadTreeInfo(treePath, repo?.DefaultBranch);
         if (info is null)
         {
-            warnings.Add($"Tree '{repoName}' in grove '{grove.Name}' is missing at {treePath}.");
+            lock (warnings)
+            {
+                warnings.Add($"Tree '{repoName}' in grove '{grove.Name}' is missing at {treePath}.");
+            }
+
             return new TreeStatus
             {
                 Repo = repoName,
@@ -276,9 +284,14 @@ internal static class StatusCommands
         return reason is null ? null : new PruneCandidateInfo { Reason = reason, Safe = safe };
     }
 
-    internal static PrInfo? TryReadPr(RepoEntry? repo, string branch, List<string>? warnings = null)
+    /// <summary>
+    /// The newest pull request whose head is the branch, or null. gh runs inside the registered
+    /// clone, which is how it knows the GitHub repository. `pr list --head` matches the branch
+    /// name exactly; `pr view 123` would read a numeric branch name as a pull request number.
+    /// </summary>
+    internal static PrInfo? TryReadPr(RepoEntry? repo, string branch, int timeoutMs = 400)
     {
-        if (repo is null || repo.Provider != "github" || !Open.OpenCommands.CommandExists("gh"))
+        if (repo is null || repo.Provider != "github" || !Directory.Exists(repo.Path) || !Open.OpenCommands.CommandExists("gh"))
         {
             return null;
         }
@@ -289,13 +302,14 @@ internal static class StatusCommands
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            WorkingDirectory = repo.Path,
         };
-        startInfo.ArgumentList.Add("pr");
-        startInfo.ArgumentList.Add("view");
-        startInfo.ArgumentList.Add("--json");
-        startInfo.ArgumentList.Add("number,state");
-        startInfo.ArgumentList.Add("--head");
-        startInfo.ArgumentList.Add(branch);
+        foreach (string argument in (string[])["pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number,state"])
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        startInfo.Environment["GH_PROMPT_DISABLED"] = "1";
 
         try
         {
@@ -308,7 +322,7 @@ internal static class StatusCommands
             using Process process = started;
             Task<string> stdout = process.StandardOutput.ReadToEndAsync();
             _ = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(400))
+            if (!process.WaitForExit(timeoutMs))
             {
                 try
                 {
@@ -318,7 +332,6 @@ internal static class StatusCommands
                 {
                 }
 
-                warnings?.Add($"gh timed out checking PR for branch '{branch}'; status shown without PR state.");
                 return null;
             }
 
@@ -328,8 +341,14 @@ internal static class StatusCommands
             }
 
             using JsonDocument json = JsonDocument.Parse(stdout.Result);
-            int number = json.RootElement.TryGetProperty("number", out JsonElement num) ? num.GetInt32() : 0;
-            string state = json.RootElement.TryGetProperty("state", out JsonElement st) ? st.GetString() ?? "open" : "open";
+            if (json.RootElement.GetArrayLength() == 0)
+            {
+                return null;
+            }
+
+            JsonElement pr = json.RootElement[0];
+            int number = pr.TryGetProperty("number", out JsonElement num) ? num.GetInt32() : 0;
+            string state = pr.TryGetProperty("state", out JsonElement st) ? st.GetString() ?? "open" : "open";
             return new PrInfo { Provider = "github", Number = number, State = state.ToLowerInvariant() };
         }
         catch (Exception)

@@ -117,12 +117,8 @@ internal static class PruneCommands
         ForestDocument document = store.Load();
 
         // The full review model: every grove, every tree, with its prune reason and lock state.
-        List<PruneGroveModel> groves = BuildGroveModels(document, config, staleAge, offline, forceLocalCommits);
-        List<PruneCandidate> candidates = groves
-            .SelectMany(g => g.Trees)
-            .Where(t => t.Candidate)
-            .Select(ToCandidate)
-            .ToList();
+        // On a TTY the review opens first and evaluates the trees in the background.
+        List<PruneGroveModel> groves = [];
 
         List<string> removed = [];
         List<PruneSkipped> skipped = [];
@@ -133,14 +129,19 @@ internal static class PruneCommands
         // AC-Q8: the review screen replaces the dry-run listing on a TTY. Without --apply it
         // stays a dry run: the typed 'y' only shows the plan (AC-P1); with --apply the typed
         // 'y' removes exactly the ticked trees.
-        bool interactive = groves.Count > 0
+        bool interactive = document.Groves.Any(g => g.Repos.Count > 0)
             && !options.Has("--yes")
             && Ui.ArbUi.CanPrompt(options);
 
         HashSet<string>? approved = null;
         if (interactive)
         {
-            approved = Ui.PruneReview.Show(groves, dryRun: !apply, options, config);
+            // The user sees progress here, so PR lookups may take longer than in a script.
+            approved = Ui.PruneReview.Show(
+                progress => groves = BuildGroveModels(document, config, staleAge, offline, forceLocalCommits, prTimeoutMs: 5000, progress),
+                dryRun: !apply,
+                options,
+                config);
             if (approved is null)
             {
                 OutputWriter.WriteMessage("Prune cancelled.", options.Quiet);
@@ -155,6 +156,8 @@ internal static class PruneCommands
         }
         else
         {
+            groves = BuildGroveModels(document, config, staleAge, offline, forceLocalCommits);
+
             // Non-interactive JSON/text contract: locked candidates are reported as skipped.
             foreach (PruneTreeModel tree in groves.SelectMany(g => g.Trees).Where(t => t.Candidate && t.Locked))
             {
@@ -167,6 +170,12 @@ internal static class PruneCommands
                 });
             }
         }
+
+        List<PruneCandidate> candidates = groves
+            .SelectMany(g => g.Trees)
+            .Where(t => t.Candidate)
+            .Select(ToCandidate)
+            .ToList();
 
         if (apply)
         {
@@ -303,19 +312,24 @@ internal static class PruneCommands
         ArboristConfig config,
         TimeSpan staleAge,
         bool offline,
-        bool forceLocalCommits)
+        bool forceLocalCommits,
+        int prTimeoutMs = 400,
+        Action<int, int>? progress = null)
     {
         List<(GroveEntry Grove, string RepoName)> items = document.Groves
             .Where(g => g.Repos.Count > 0)
             .SelectMany(g => g.Repos.Select(r => (g, r)))
             .ToList();
 
+        int done = 0;
+        progress?.Invoke(0, items.Count);
         Dictionary<(string Grove, string Repo), PruneTreeModel> evaluated = items
             .AsParallel()
             .WithDegreeOfParallelism(Math.Min(8, Math.Max(1, items.Count)))
             .Select(item =>
             {
-                PruneTreeModel model = EvaluateTree(document, config, item.Grove, item.RepoName, staleAge, offline, forceLocalCommits);
+                PruneTreeModel model = EvaluateTree(document, config, item.Grove, item.RepoName, staleAge, offline, forceLocalCommits, prTimeoutMs);
+                progress?.Invoke(Interlocked.Increment(ref done), items.Count);
                 return (Key: (item.Grove.Name, item.RepoName), Model: model);
             })
             .ToDictionary(x => x.Key, x => x.Model);
@@ -346,7 +360,8 @@ internal static class PruneCommands
         string repoName,
         TimeSpan staleAge,
         bool offline,
-        bool forceLocalCommits)
+        bool forceLocalCommits,
+        int prTimeoutMs)
     {
         string treePath = ForestPaths.TreePath(document, config, grove, repoName);
         RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
@@ -356,7 +371,7 @@ internal static class PruneCommands
             return MissingTree(document, config, grove, repoName);
         }
 
-        PrInfo? pr = offline ? null : Status.StatusCommands.TryReadPr(repo, info.Branch);
+        PrInfo? pr = offline ? null : Status.StatusCommands.TryReadPr(repo, info.Branch, prTimeoutMs);
         bool mergedSignal = pr?.State == "merged"
             || IsMergedIntoDefaultWithWork(repo, info.Branch)
             || BranchWasMerged(repo, info.Branch);

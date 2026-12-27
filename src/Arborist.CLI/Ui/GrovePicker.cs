@@ -17,12 +17,15 @@ internal sealed class GrovePickerRow
     /// <summary>Number of trees with uncommitted changes; filled in asynchronously.</summary>
     public int DirtyTrees { get; set; }
 
-    public override string ToString()
-    {
-        string slug = string.IsNullOrWhiteSpace(Grove.Slug) ? string.Empty : $"  ({Grove.Slug})";
-        string dirty = DirtyTrees > 0 ? $"  ●{DirtyTrees} dirty" : string.Empty;
-        return $"{Grove.Name}{slug}{dirty}";
-    }
+    /// <summary>The label, most important parts last to go when the terminal is narrow.</summary>
+    public List<Segment> Segments() =>
+    [
+        new(Grove.Name, Fit.Name),
+        new(string.IsNullOrWhiteSpace(Grove.Slug) ? string.Empty : $"  ({Grove.Slug})", Fit.DropSecond),
+        new(DirtyTrees > 0 ? $"  ●{DirtyTrees} dirty" : string.Empty, Color: "yellow"),
+    ];
+
+    public override string ToString() => Grove.Name;
 }
 
 /// <summary>
@@ -59,7 +62,12 @@ internal static class GrovePicker
         int lastX = -1;
         int lastY = -1;
 
-        OptionList<GrovePickerRow> list = new() { ActivateOnClick = false };
+        ViewLayout layout = new(ArbUi.ColorEnabled(options));
+        OptionList<GrovePickerRow> list = new()
+        {
+            ActivateOnClick = false,
+            ItemTemplate = layout.RowTemplate<GrovePickerRow>(prefix: 2, r => r.Segments()),
+        };
         List<GrovePickerRow> rows = groves.Select(g => new GrovePickerRow { Grove = g }).ToList();
         Refilter(list, rows, query, preferred: null);
 
@@ -77,6 +85,7 @@ internal static class GrovePicker
         {
             query = value;
             Refilter(list, rows, query, preferred);
+            layout.Changed();
         }
 
         ArbUi.ArbInputRoot root = new()
@@ -196,7 +205,7 @@ internal static class GrovePicker
                     return;
                 }
 
-                int? row = RowAt(list, e.UiX, e.UiY);
+                int? row = ViewLayout.RowAt(list, list.Scroll, list.Items.Count, e.UiX, e.UiY);
                 if (row is int index)
                 {
                     list.SelectedIndex = index;
@@ -204,19 +213,26 @@ internal static class GrovePicker
                 }
             },
         };
-        root.Content(
-            new Group("Select a grove")
-                .Padding(1)
-                .Content(
-                    new VStack(
-                        new TextBlock(() =>
-                            $"filter: {query} · {list.Items.Count} match(es) · type to filter · Backspace edits · Enter or double-click opens · Esc or Ctrl+C cancels"),
-                        list)
-                    .Spacing(1)));
+        root.Content(layout.Frame(
+            "Select a grove",
+            () =>
+            [
+                .. ViewLayout.Wrap($"filter: {query} · {list.Items.Count} match(es)", layout.Width),
+                .. list.Items.Count == 0
+                    ? ViewLayout.Wrap("No grove matches. Backspace edits the filter.", layout.Width)
+                    : [],
+            ],
+            list,
+            list.Scroll,
+            () => list.SelectedIndex,
+            () => layout.Keys(
+                ["type to filter", "Enter opens", "Esc cancels"],
+                ["↑/↓ or click selects", "double-click opens", "Backspace edits", "Ctrl+C cancels"],
+                canToggle: false)));
 
-        StartBadgeLookups(document, config, list, rows);
+        StartBadgeLookups(document, config, list, rows, layout);
 
-        ArbUi.Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
+        ArbUi.Run(root, layout, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
         return chosen;
     }
 
@@ -273,7 +289,8 @@ internal static class GrovePicker
         ForestDocument document,
         ArboristConfig config,
         OptionList<GrovePickerRow> list,
-        List<GrovePickerRow> rows)
+        List<GrovePickerRow> rows,
+        ViewLayout layout)
     {
         foreach (GrovePickerRow row in rows)
         {
@@ -296,7 +313,11 @@ internal static class GrovePicker
 
                 if (list.App is { } app)
                 {
-                    app.Post(() => row.DirtyTrees = dirty);
+                    app.Post(() =>
+                    {
+                        row.DirtyTrees = dirty;
+                        layout.Changed();
+                    });
                 }
             });
         }
@@ -311,23 +332,5 @@ internal static class GrovePicker
         }
 
         list.SelectedIndex = Math.Clamp(list.SelectedIndex + delta, 0, count - 1);
-    }
-
-    /// <summary>The list row under a screen coordinate, or null when the point is outside it.</summary>
-    private static int? RowAt(OptionList<GrovePickerRow> list, int x, int y)
-    {
-        if (list.Bounds.Width <= 0 || list.Bounds.Height <= 0)
-        {
-            return null;
-        }
-
-        if (x < list.Bounds.X || x >= list.Bounds.X + list.Bounds.Width
-            || y < list.Bounds.Y || y >= list.Bounds.Y + list.Bounds.Height)
-        {
-            return null;
-        }
-
-        int index = list.Scroll.OffsetY + (y - list.Bounds.Y);
-        return (uint)index < (uint)list.Items.Count ? index : null;
     }
 }
