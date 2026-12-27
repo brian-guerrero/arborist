@@ -10,12 +10,14 @@ internal static class NavigationCommands
 {
     public static int Path(CliOptions options, ArboristConfig config)
     {
-        string input = options.Positionals.ElementAtOrDefault(1)
-            ?? throw CommandLine.UsageError("Missing <grove> for arb path.");
+        string? input = options.Positionals.ElementAtOrDefault(1);
         string? repo = options.Positionals.ElementAtOrDefault(2);
 
         using StateStore store = StateStore.OpenReadOnly();
         ForestDocument document = store.Load();
+        // A missing grove opens the picker on a TTY (AC-N2), including through the shell
+        // wrapper's `cd`, whose command substitution captures stdout; the view then renders
+        // on stderr and the one path still goes to stdout (AC-N1).
         GroveResolution resolution = ResolveWithPicker(document, config, input, options);
         string path = repo is not null
             ? ForestPaths.TreePath(
@@ -28,15 +30,7 @@ internal static class NavigationCommands
                 : ForestPaths.GrovePath(document, config, resolution.Grove);
 
         path = System.IO.Path.GetFullPath(path);
-        if (options.Json)
-        {
-            OutputWriter.WriteJson(new PathResult { Path = path }, ArboristJsonContext.Default.PathResult);
-        }
-        else
-        {
-            Console.Out.WriteLine(path);
-        }
-
+        WritePathResult(options, path);
         return 0;
     }
 
@@ -77,6 +71,26 @@ internal static class NavigationCommands
                 : ForestPaths.TreePath(document, config, resolution.Grove, resolution.RepoName));
         store.Save(document);
 
+        WritePathResult(options, path);
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Prints the resolved path (AC-N1): exactly one absolute directory on stdout — or, when
+    /// the shell wrapper passes ARB_RESULT_FILE, into that file instead. The wrapper keeps the
+    /// terminal attached to the process so the interactive picker (AC-N2) renders normally,
+    /// and reads the result from the file to cd.
+    /// </summary>
+    private static void WritePathResult(CliOptions options, string path)
+    {
+        string? resultFile = Environment.GetEnvironmentVariable("ARB_RESULT_FILE");
+        if (!string.IsNullOrEmpty(resultFile))
+        {
+            File.WriteAllText(resultFile, path + "\n");
+            return;
+        }
+
         if (options.Json)
         {
             OutputWriter.WriteJson(new PathResult { Path = path }, ArboristJsonContext.Default.PathResult);
@@ -85,8 +99,6 @@ internal static class NavigationCommands
         {
             Console.Out.WriteLine(path);
         }
-
-        return 0;
     }
 
     public static GroveResolution ResolveWithPicker(
@@ -102,7 +114,7 @@ internal static class NavigationCommands
                 throw CommandLine.UsageError("Missing <grove>. Pass a grove key, or run on a TTY to open the picker.");
             }
 
-            return new GroveResolution(PickGrove(document.Groves, config, options, string.Empty));
+            return new GroveResolution(PickGrove(document, document.Groves, config, options, string.Empty));
         }
 
         try
@@ -111,7 +123,7 @@ internal static class NavigationCommands
         }
         catch (ArbException e) when (e.Code == "ambiguous-match" && CanUsePicker(options))
         {
-            return new GroveResolution(PickGrove(document.Groves, config, options, input));
+            return new GroveResolution(PickGrove(document, document.Groves, config, options, input));
         }
     }
 
@@ -130,9 +142,9 @@ internal static class NavigationCommands
     private static bool CanUsePicker(CliOptions options)
         => Ui.ArbUi.CanPrompt(options);
 
-    private static GroveEntry PickGrove(List<GroveEntry> groves, ArboristConfig config, CliOptions options, string filter)
+    private static GroveEntry PickGrove(ForestDocument document, List<GroveEntry> groves, ArboristConfig config, CliOptions options, string filter)
     {
-        GroveEntry? picked = Ui.ArbUi.PickGrove(groves, filter, options, config);
+        GroveEntry? picked = Ui.GrovePicker.Show(document, groves, filter, options, config);
         return picked
             ?? throw CommandLine.UsageError("Grove selection was cancelled.");
     }

@@ -13,6 +13,11 @@
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <!-- The compiler only reports IDE0005 (unused using) during builds when documentation
+         generation is on; the XML file itself is not shipped, and CS1591 (missing docs on
+         public members) is noise for an internal-only CLI. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
     <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2027;IL3050</WarningsAsErrors>
     <TomlSerializerIsReflectionEnabledByDefault>false</TomlSerializerIsReflectionEnabledByDefault>

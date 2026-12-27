@@ -1,9 +1,9 @@
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+
 using Arborist.CLI.Cli;
 using Arborist.CLI.Config;
-using Arborist.CLI.Errors;
 using Arborist.CLI.Output;
 using Arborist.CLI.State;
 
@@ -36,6 +36,8 @@ internal sealed class WorkspaceExtensions
 [JsonSerializable(typeof(WorkspaceDocument))]
 internal partial class OpenJsonContext : JsonSerializerContext;
 
+internal sealed record OpenResult(string Message, List<string> Warnings);
+
 internal static class OpenCommands
 {
     public static int Execute(CliOptions options, ArboristConfig config)
@@ -45,7 +47,47 @@ internal static class OpenCommands
         string input = options.Positionals.ElementAtOrDefault(1)
             ?? Navigation.NavigationCommands.CurrentGrove(document, config)
             ?? throw CommandLine.UsageError("Missing <grove> for arb open.");
-        GroveEntry grove = Navigation.NavigationCommands.ResolveWithPicker(document, config, input, options).Grove;
+
+        OpenResult result = OpenGrove(
+            document,
+            config,
+            Navigation.NavigationCommands.ResolveWithPicker(document, config, input, options).Grove.Name,
+            options.Value("--ide"),
+            options.Has("--herdr"),
+            options.DryRun);
+
+        if (options.Json)
+        {
+            OutputWriter.WriteJson(
+                new SimpleResult { Message = result.Message, Warnings = result.Warnings },
+                ArboristJsonContext.Default.SimpleResult);
+        }
+        else
+        {
+            OutputWriter.WriteMessage(result.Message, options.Quiet);
+            foreach (string warning in result.Warnings)
+            {
+                OutputWriter.WriteMessage($"warning: {warning}", options.Quiet);
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Opens one grove by key: generates the workspace file, optionally creates the herdr
+    /// workspace, launches the IDE, and fires grove.opened. Returns the message and warnings
+    /// so callers that cannot print (the interactive dashboard) can show them inline.
+    /// </summary>
+    public static OpenResult OpenGrove(
+        ForestDocument document,
+        ArboristConfig config,
+        string groveName,
+        string? ide,
+        bool herdr,
+        bool dryRun)
+    {
+        GroveEntry grove = ForestPaths.Resolve(document, config, groveName).Grove;
         string grovePath = ForestPaths.GrovePath(document, config, grove);
         List<string> treePaths = grove.Repos
             .Select(r => ForestPaths.TreePath(document, config, grove, r))
@@ -69,18 +111,18 @@ internal static class OpenCommands
             warnings.Add($"Generated workspace file at {workspacePath}.");
         }
 
-        if (options.Has("--herdr") && config.Herdr.Enabled != "never" && CommandExists("herdr"))
+        if (herdr && config.Herdr.Enabled != "never" && CommandExists("herdr"))
         {
             Herdr.CreateWorkspace(grove.Name, treePaths, warnings);
         }
-        else if (options.Has("--herdr"))
+        else if (herdr)
         {
             warnings.Add("herdr is not installed or disabled; opened the configured IDE instead.");
         }
 
-        if (!options.DryRun)
+        if (!dryRun)
         {
-            LaunchIde(options.Value("--ide"), config, grovePath, workspacePath, warnings);
+            LaunchIde(ide, config, grovePath, workspacePath, warnings);
 
             // AC-X3: grove.opened runs after arb open launches the IDE.
             Extensions.ExtensionRunner.RunEvent(
@@ -89,23 +131,7 @@ internal static class OpenCommands
                 warnings);
         }
 
-        string message = $"Opened grove {grove.Name}.";
-        if (options.Json)
-        {
-            OutputWriter.WriteJson(
-                new SimpleResult { Message = message, Warnings = warnings },
-                ArboristJsonContext.Default.SimpleResult);
-        }
-        else
-        {
-            OutputWriter.WriteMessage(message, options.Quiet);
-            foreach (string warning in warnings)
-            {
-                OutputWriter.WriteMessage($"warning: {warning}", options.Quiet);
-            }
-        }
-
-        return 0;
+        return new OpenResult($"Opened grove {grove.Name}.", warnings);
     }
 
     private static void LaunchIde(string? requested, ArboristConfig config, string grovePath, string workspacePath, List<string> warnings)

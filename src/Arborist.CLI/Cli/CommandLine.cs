@@ -60,6 +60,7 @@ internal static class CommandLine
           arb new <key> [slug] [--repos <a,b>] [--from <branch>]
           arb grove add|remove <grove> <repo>
           arb grove meta get|set <grove> <name> [value]
+          arb grove retitle <grove> <slug>
 
         daily:
           arb status [grove] [--offline] [--watch] [--json]
@@ -68,7 +69,7 @@ internal static class CommandLine
           arb open [grove] [--ide <ide>] [--herdr]
           arb sync [grove] [--merge] [--rebase]
           arb rebase [grove] [--continue] [--abort]
-          arb prune [--apply] [--keep-branch] [--older-than <days>] [--force]
+          arb prune [--apply] [--keep-branch] [--older-than <days>] [--force-local-commits]
           arb undo
           arb prompt
           arb doctor

@@ -1,5 +1,5 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
+
 using Arborist.CLI.Cli;
 using Arborist.CLI.Config;
 using Arborist.CLI.Errors;
@@ -188,6 +188,20 @@ internal static class GroveCommands
         string treePath = ForestPaths.TreePath(document, config, grove, repoName);
         RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
 
+        List<string> warnings = [];
+
+        // Removing the last tree removes the grove itself (metadata and workspace files go with
+        // it), so a blocking grove.pruning hook gets a chance to stop it first (AC-X3/X4).
+        bool lastTree = grove.Repos.Count == 1
+            && string.Equals(grove.Repos[0], repoName, StringComparison.OrdinalIgnoreCase);
+        if (lastTree)
+        {
+            Extensions.ExtensionRunner.RunEvent(
+                Extensions.ExtensionEvents.GrovePruning,
+                new Extensions.ExtensionContext { Document = document, Config = config, Grove = grove },
+                warnings);
+        }
+
         if (!Directory.Exists(treePath))
         {
             WriteSimple(options, $"Tree '{repoName}' in grove '{grove.Name}' is already missing.");
@@ -219,8 +233,25 @@ internal static class GroveCommands
         }
 
         grove.Repos.Remove(repoName);
+        string message;
+        if (grove.Repos.Count == 0)
+        {
+            // The last tree is gone: the grove goes with it.
+            document.Groves.Remove(grove);
+            GroveFolder.Cleanup(ForestPaths.GrovePath(document, config, grove), warnings);
+            Extensions.ExtensionRunner.RunEvent(
+                Extensions.ExtensionEvents.GrovePruned,
+                new Extensions.ExtensionContext { Document = document, Config = config, Grove = grove },
+                warnings);
+            message = $"Removed {repoName} from grove {grove.Name}; that was its last tree, so the grove was removed. Local branch was kept.";
+        }
+        else
+        {
+            message = $"Removed {repoName} from grove {grove.Name}. Local branch was kept.";
+        }
+
         store.Save(document);
-        WriteSimple(options, $"Removed {repoName} from grove {grove.Name}. Local branch was kept.");
+        WriteSimple(options, message, warnings);
         return 0;
     }
 

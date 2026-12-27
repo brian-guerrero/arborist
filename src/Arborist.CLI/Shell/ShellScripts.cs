@@ -19,15 +19,30 @@ internal static class ShellScripts
 
     private const string Bash = """
         # arborist shell integration for bash (arb init bash)
+        # go/cd keep the terminal attached to arb (the interactive picker renders on it) and
+        # read the chosen directory from ARB_RESULT_FILE instead of capturing stdout, which
+        # would disable the picker.
         arb() {
-            if [ "$1" = "go" ]; then
-                local __arb_dir
-                __arb_dir="$(command arb go "${@:2}")" || return $?
-                builtin cd "$__arb_dir" || return $?
-            elif [ "$1" = "cd" ]; then
-                local __arb_dir
-                __arb_dir="$(command arb path "${@:2}")" || return $?
-                builtin cd "$__arb_dir" || return $?
+            if [ "$1" = "go" ] || [ "$1" = "cd" ]; then
+                local __arb_sub="$1" __arb_t __arb_dir __arb_rc
+                if [ "$__arb_sub" = "cd" ]; then
+                    __arb_sub="path"
+                fi
+                __arb_t="$(mktemp)"
+                if ARB_RESULT_FILE="$__arb_t" command arb "$__arb_sub" "${@:2}"; then
+                    __arb_dir="$(<"$__arb_t")"
+                    rm -f "$__arb_t"
+                    if [ -n "$__arb_dir" ]; then
+                        builtin cd "$__arb_dir"
+                    else
+                        echo "arb: no directory was resolved" >&2
+                        return 1
+                    fi
+                else
+                    __arb_rc=$?
+                    rm -f "$__arb_t"
+                    return "$__arb_rc"
+                fi
             else
                 command arb "$@"
             fi
@@ -54,15 +69,30 @@ internal static class ShellScripts
 
     private const string Zsh = """
         # arborist shell integration for zsh (arb init zsh)
+        # go/cd keep the terminal attached to arb (the interactive picker renders on it) and
+        # read the chosen directory from ARB_RESULT_FILE instead of capturing stdout, which
+        # would disable the picker.
         arb() {
-            if [[ "$1" == "go" ]]; then
-                local dir
-                dir="$(command arb go "${@:2}")" || return $?
-                builtin cd "$dir" || return $?
-            elif [[ "$1" == "cd" ]]; then
-                local dir
-                dir="$(command arb path "${@:2}")" || return $?
-                builtin cd "$dir" || return $?
+            if [[ "$1" == "go" || "$1" == "cd" ]]; then
+                local __arb_sub="$1" __arb_t __arb_dir __arb_rc
+                if [[ "$__arb_sub" == "cd" ]]; then
+                    __arb_sub="path"
+                fi
+                __arb_t="$(mktemp)"
+                if ARB_RESULT_FILE="$__arb_t" command arb "$__arb_sub" "${@:2}"; then
+                    __arb_dir="$(<"$__arb_t")"
+                    rm -f "$__arb_t"
+                    if [[ -n "$__arb_dir" ]]; then
+                        builtin cd "$__arb_dir"
+                    else
+                        echo "arb: no directory was resolved" >&2
+                        return 1
+                    fi
+                else
+                    __arb_rc=$?
+                    rm -f "$__arb_t"
+                    return "$__arb_rc"
+                fi
             else
                 command arb "$@"
             fi
@@ -87,17 +117,23 @@ internal static class ShellScripts
 
     private const string Fish = """
         # arborist shell integration for fish (arb init fish)
+        # go/cd keep the terminal attached to arb (the interactive picker renders on it) and
+        # read the chosen directory from ARB_RESULT_FILE instead of capturing stdout, which
+        # would disable the picker.
         function arb
-            if test (count $argv) -ge 1; and test "$argv[1]" = "go"
-                set -l dir (command arb go $argv[2..-1])
-                or return $status
-                cd $dir
-                or return $status
-            else if test (count $argv) -ge 1; and test "$argv[1]" = "cd"
-                set -l dir (command arb path $argv[2..-1])
-                or return $status
-                cd $dir
-                or return $status
+            if test (count $argv) -ge 1; and test "$argv[1]" = "go" -o "$argv[1]" = "cd"
+                set -l sub $argv[1]
+                if test "$sub" = "cd"
+                    set sub path
+                end
+                set -l t (mktemp)
+                if ARB_RESULT_FILE=$t command arb $sub $argv[2..-1]
+                    cd (cat $t)
+                    rm -f $t
+                else
+                    rm -f $t
+                    return $status
+                end
             else
                 command arb $argv
             end
@@ -110,6 +146,9 @@ internal static class ShellScripts
 
     private const string PowerShell = """
         # arborist shell integration for PowerShell (arb init pwsh)
+        # go/cd keep the terminal attached to arb (the interactive picker renders on it) and
+        # read the chosen directory from ARB_RESULT_FILE instead of capturing stdout, which
+        # would disable the picker.
         function global:arb {
             $exe = (Get-Command -Name arb -All -ErrorAction SilentlyContinue |
                 Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1).Source
@@ -118,9 +157,18 @@ internal static class ShellScripts
                 $sub = if ($args[0] -eq 'go') { 'go' } else { 'path' }
                 $rest = @()
                 if ($args.Count -gt 1) { $rest = $args[1..($args.Count - 1)] }
-                $dir = & $exe $sub @rest
-                if ($LASTEXITCODE -ne 0) { return }
-                Set-Location $dir
+                $t = [System.IO.Path]::GetTempFileName()
+                $old = $env:ARB_RESULT_FILE
+                $env:ARB_RESULT_FILE = $t
+                try {
+                    & $exe $sub @rest
+                    if ($LASTEXITCODE -ne 0) { return }
+                    $dir = (Get-Content -LiteralPath $t | Select-Object -First 1)
+                    if ($dir) { Set-Location $dir }
+                } finally {
+                    Remove-Item -LiteralPath $t -ErrorAction SilentlyContinue
+                    if ($null -ne $old) { $env:ARB_RESULT_FILE = $old } else { Remove-Item Env:ARB_RESULT_FILE -ErrorAction SilentlyContinue }
+                }
             } else {
                 & $exe @args
             }

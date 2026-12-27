@@ -1,9 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Arborist.CLI.Cli;
 using Arborist.CLI.Config;
 using Arborist.CLI.Errors;
-using Arborist.CLI.Output;
 using Arborist.CLI.State;
 
 namespace Arborist.CLI.Extensions;

@@ -1,13 +1,10 @@
-using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
+
 using Arborist.CLI.Cli;
 using Arborist.CLI.Config;
 using Arborist.CLI.Errors;
-using Arborist.CLI.Output;
-using Arborist.CLI.Prune;
 using Arborist.CLI.State;
-using Arborist.CLI.Status;
+
 using XenoAtom.Terminal;
 using XenoAtom.Terminal.UI;
 using XenoAtom.Terminal.UI.Controls;
@@ -29,7 +26,7 @@ internal static class ArbUi
     /// unhandled. When <see cref="TakeFocus"/> is set, the root itself is focused and sees
     /// every key, which is used for views without focusable children (status, confirm).
     /// </summary>
-    private sealed class ArbInputRoot : ContentVisual
+    internal sealed class ArbInputRoot : ContentVisual
     {
         public Action<KeyEventArgs>? KeyHandler;
         public Action<PointerEventArgs>? PointerPressedHandler;
@@ -76,7 +73,7 @@ internal static class ArbUi
     /// While a view owns the terminal, ISIG is off, so keyboard Ctrl+C arrives as a plain
     /// '\x03' key instead of SIGINT (AC-Q8). Every view treats that key as cancel or quit.
     /// </summary>
-    private static bool IsCtrlC(KeyEventArgs e) => e.Char == '\x03';
+    internal static bool IsCtrlC(KeyEventArgs e) => e.Char == '\x03';
 
     /// <summary>
     /// Runs an inline live region. Key-driven exits flow through the update callback, which the
@@ -84,7 +81,7 @@ internal static class ArbUi
     /// host's finally block disposes it, which restores the terminal on exit, error, or Ctrl+C
     /// instead of dying in raw mode.
     /// </summary>
-    private static void Run(Visual root, Func<TerminalLoopResult> onUpdate, bool mouse)
+    internal static void Run(Visual root, Func<TerminalLoopResult> onUpdate, bool mouse)
     {
         // AC-Q7: re-apply the pre-view termios settings no matter how the view ends. The views
         // switch the tty to raw mode; a leak in the library's scope cleanup would leave the
@@ -175,98 +172,6 @@ internal static class ArbUi
         {
             // Best-effort: PosixTermios.Restore is the actual safety net.
         }
-    }
-
-    /// <summary>
-    /// The grove picker: click selects, double-click opens, the wheel moves the selection,
-    /// and the keyboard (arrows, type-to-jump, Enter) always works. Returns null when cancelled.
-    /// </summary>
-    public static GroveEntry? PickGrove(
-        List<GroveEntry> groves,
-        string filter,
-        CliOptions options,
-        ArboristConfig config)
-    {
-        List<GroveEntry> matches = groves
-            .Where(g => string.IsNullOrEmpty(filter)
-                || g.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
-                || (g.Slug?.Contains(filter, StringComparison.OrdinalIgnoreCase) ?? false))
-            .ToList();
-        if (matches.Count == 0)
-        {
-            throw new ArbException(
-                "grove-not-found",
-                string.IsNullOrEmpty(filter) ? "There are no groves." : $"No groves match '{filter}'.",
-                "Run arb status to list groves.",
-                7);
-        }
-
-        bool mouse = MouseEnabled(options, config);
-        State<bool> stop = new(false);
-        int? chosen = null;
-
-        OptionList<string> list = new(matches.Select(GroveLabel).ToList(), 0)
-        {
-            ActivateOnClick = false,
-        };
-        list.ItemActivatedRouted += (_, e) =>
-        {
-            chosen = e.Index;
-            stop.Value = true;
-        };
-
-        long lastPress = 0;
-        int lastX = -1;
-        int lastY = -1;
-        ArbInputRoot root = new()
-        {
-            KeyHandler = e =>
-            {
-                if (IsCtrlC(e))
-                {
-                    stop.Value = true;
-                    e.Handled = true;
-                }
-            },
-            PointerPressedHandler = e =>
-            {
-                if (e.Button != TerminalMouseButton.Left)
-                {
-                    return;
-                }
-
-                bool doubleClick = e.ClickCount >= 2
-                    || e.RawEvent is TerminalMouseEvent { Kind: TerminalMouseKind.DoubleClick };
-                long now = Environment.TickCount64;
-                if (!doubleClick)
-                {
-                    doubleClick = now - lastPress < 500
-                        && Math.Abs(e.UiX - lastX) <= 2
-                        && Math.Abs(e.UiY - lastY) <= 2;
-                }
-
-                lastPress = now;
-                lastX = e.UiX;
-                lastY = e.UiY;
-                if (doubleClick)
-                {
-                    // The first click of the pair has already selected this row.
-                    chosen = list.SelectedIndex;
-                    stop.Value = true;
-                }
-            },
-        };
-        root.Content(
-            new Group("Select a grove")
-                .Padding(1)
-                .Content(
-                    new VStack(
-                        new TextBlock("↑/↓ or type to jump · Enter opens · click selects · double-click opens · Esc or Ctrl+C cancels"),
-                        list)
-                    .Spacing(1)));
-
-        Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
-        return chosen is int index && index >= 0 && index < matches.Count ? matches[index] : null;
     }
 
     /// <summary>
@@ -364,7 +269,7 @@ internal static class ArbUi
         return selected;
     }
 
-    private enum ConfirmResult
+    internal enum ConfirmResult
     {
         Confirmed,
         Back,
@@ -372,122 +277,11 @@ internal static class ArbUi
     }
 
     /// <summary>
-    /// The prune review. Clicks and Space only tick trees; 'a' opens a confirm step, and only
-    /// a typed 'y' removes anything, so no removal is ever a single click. Returns the approved
-    /// candidate paths, or null when cancelled.
+    /// A typed confirmation step: the root owns focus and sees every key, so only a typed 'y'
+    /// confirms; any other key goes back and Esc or Ctrl+C cancels (AC-Q8: no removal is ever a
+    /// single click or key).
     /// </summary>
-    public static HashSet<string>? ReviewPrune(
-        List<PruneCandidate> candidates,
-        CliOptions options,
-        ArboristConfig config)
-    {
-        bool mouse = MouseEnabled(options, config);
-        bool[] ticked = candidates.Select(c => c.Safe).ToArray();
-
-        while (true)
-        {
-            // Review step: the list owns focus; keys it does not handle reach the root.
-            State<bool> stop = new(false);
-            bool accepted = false;
-
-            SelectionList<string> list = new();
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                PruneCandidate candidate = candidates[i];
-                list.AddItem(
-                    $"{candidate.Grove}/{candidate.Repo}  {candidate.Reason}{(candidate.Safe ? string.Empty : ", unsafe")}  {candidate.Path}",
-                    ticked[i]);
-            }
-
-            int Ticked()
-            {
-                int count = 0;
-                for (int i = 0; i < list.Checked.Count; i++)
-                {
-                    if (list.Checked[i])
-                    {
-                        count++;
-                    }
-                }
-
-                return count;
-            }
-
-            ArbInputRoot review = new()
-            {
-                KeyHandler = e =>
-                {
-                    if (IsCtrlC(e))
-                    {
-                        stop.Value = true;
-                        e.Handled = true;
-                    }
-                    else if (e.Modifiers == TerminalModifiers.None && e.Char is ' ')
-                    {
-                        // The VT decoder reports a typed space as plain text, not
-                        // TerminalKey.Space, so the tick is applied here.
-                        int index = list.SelectedIndex;
-                        if (index >= 0 && index < list.Checked.Count)
-                        {
-                            list.Checked[index] = !list.Checked[index];
-                            e.Handled = true;
-                        }
-                    }
-                    else if (e.Char is 'a' or 'A' && Ticked() > 0)
-                    {
-                        accepted = true;
-                        stop.Value = true;
-                    }
-                },
-            };
-            review.Content(
-                new Group("Prune review (dry run)")
-                    .Padding(1)
-                    .Content(
-                        new VStack(
-                            new TextBlock("Tick the trees to remove. A grove is removed only when all its trees are ticked and safe."),
-                            list,
-                            new TextBlock(() => "Space/Enter/click ticks a tree · Ctrl+A all · Ctrl+N invert · a reviews the removal · Esc or Ctrl+C cancels"))
-                        .Spacing(1)));
-
-            Run(review, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
-
-            if (!accepted)
-            {
-                return null;
-            }
-
-            for (int i = 0; i < ticked.Length && i < list.Checked.Count; i++)
-            {
-                ticked[i] = list.Checked[i];
-            }
-
-            int toRemove = Ticked();
-
-            // Confirm step: the root owns focus and sees every key; only a typed 'y' removes.
-            ConfirmResult confirm = RunConfirm(toRemove, mouse);
-            if (confirm == ConfirmResult.Cancelled)
-            {
-                return null;
-            }
-
-            if (confirm == ConfirmResult.Confirmed)
-            {
-                HashSet<string> approved = new(StringComparer.Ordinal);
-                for (int i = 0; i < candidates.Count && i < ticked.Length; i++)
-                {
-                    if (ticked[i])
-                    {
-                        approved.Add(candidates[i].Path);
-                    }
-                }
-
-                return approved;
-            }
-        }
-    }
-
-    private static ConfirmResult RunConfirm(int count, bool mouse)
+    internal static ConfirmResult Confirm(string title, string[] lines, bool mouse)
     {
         State<bool> stop = new(false);
         bool confirmed = false;
@@ -514,14 +308,12 @@ internal static class ArbUi
                 stop.Value = true;
             },
         };
+
+        List<Visual> content = lines.Select(line => (Visual)new TextBlock(line)).ToList();
         root.Content(
-            new Group("Confirm removal")
+            new Group(title)
                 .Padding(1)
-                .Content(
-                    new VStack(
-                        new TextBlock($"About to remove {count} tree(s) and any grove they empty."),
-                        new TextBlock("Type y to remove, or any other key to go back. Esc or Ctrl+C cancels."))
-                    .Spacing(1)));
+                .Content(new VStack([.. content]).Spacing(1)));
 
         Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
         if (cancelled)
@@ -536,77 +328,6 @@ internal static class ArbUi
 
         return sawKey ? ConfirmResult.Back : ConfirmResult.Cancelled;
     }
-
-    /// <summary>
-    /// The interactive status view opened by a bare `arb` on a TTY: one screen of grove and
-    /// tree state. 'r' refreshes, 'q' or Esc quits. The root owns focus because text blocks
-    /// are not focusable.
-    /// </summary>
-    public static int StatusView(CliOptions options, ArboristConfig config)
-    {
-        bool mouse = MouseEnabled(options, config);
-        bool offline = options.Has("--offline");
-
-        using StateStore store = StateStore.OpenReadOnly();
-        ForestDocument document = store.Load();
-        StatusResult result = StatusCommands.Build(document, config, document.Groves, offline);
-
-        List<State<string>> lines = StatusCommands
-            .FormatHuman(result)
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(line => new State<string>(line))
-            .ToList();
-
-        State<bool> stop = new(false);
-
-        ArbInputRoot root = new()
-        {
-            TakeFocus = true,
-            AutoFocus = true,
-            KeyHandler = e =>
-            {
-                if (e.Char is 'r' or 'R')
-                {
-                    try
-                    {
-                        using StateStore freshStore = StateStore.OpenReadOnly();
-                        ForestDocument fresh = freshStore.Load();
-                        string[] text = StatusCommands
-                            .FormatHuman(StatusCommands.Build(fresh, config, fresh.Groves, offline))
-                            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                        for (int i = 0; i < lines.Count; i++)
-                        {
-                            lines[i].Value = i < text.Length ? text[i] : string.Empty;
-                        }
-                    }
-                    catch (ArbException)
-                    {
-                        // Keep the last rendered state; the next 'r' tries again.
-                    }
-                }
-                else if (e.Char is 'q' or 'Q' || IsCtrlC(e))
-                {
-                    stop.Value = true;
-                }
-            },
-        };
-
-        List<Visual> content = lines.Select<State<string>, Visual>(line => new TextBlock(() => line.Value)).ToList();
-        content.Add(new TextBlock(string.Empty));
-        content.Add(new TextBlock("r refresh · q, Esc, or Ctrl+C quits"));
-        root.Content(
-            new Group("arb status")
-                .Padding(1)
-                .Content(new VStack([.. content]).Spacing(0)));
-
-        Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
-        return 0;
-    }
-
-    private static string GroveLabel(GroveEntry grove)
-        => string.IsNullOrWhiteSpace(grove.Slug)
-            ? grove.Name
-            : $"{grove.Name}  ({grove.Slug})";
 
     private static string RepoLabel(RepoEntry repo)
         => $"{repo.Name}  ({repo.Provider}, {repo.DefaultBranch})";

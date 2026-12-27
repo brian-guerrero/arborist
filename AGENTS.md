@@ -2,13 +2,13 @@
 
 ## What this repo is
 - Early-stage .NET CLI/TUI for "Arborist" (`arb`) — a forest/grove/worktree manager (see `Arborist-ACs.md` for the authoritative product spec and stable AC IDs).
-- Current code is a skeleton only: `src/Arborist.CLI` (console app) with a XenoAtom.Terminal.UI menu demo in `Program.cs`; most ACs are not implemented yet. Don't assume features exist beyond what's in code.
+- The core CLI is implemented (forest, groves, navigation, status, prune, sync/rebase, open, extensions, skill, doctor) with interactive TUI views on XenoAtom.Terminal.UI: the grove picker (incremental filter + dirty badges), the new-grove repo selection, the prune review (all groves/trees, per-tree and per-grove ticks, locked unsafe rows, typed confirmation), and the status dashboard (actions, copy-path, watch, async PR fill-in). Behavior tests live in `tests/*.sh` (pty-based for interactive views); run them against the published AOT binary.
 
 ## Build / run
 - SDK pinned by `global.json` to `11.0.101` (net11.0). Use the repo's `dotnet`/SDK.
 - Restore/build: `dotnet build src/Arborist.CLI/Arborist.CLI.csproj -c Debug`
 - Run: `dotnet run --project src/Arborist.CLI/Arborist.CLI.csproj`
-- Solution: `Arborist.slnx` (includes `src/Arborist.CLI/Arborist.CLI.csproj`). No tests/CI workflows exist yet.
+- Solution: `Arborist.slnx` (includes `src/Arborist.CLI/Arborist.CLI.csproj`). Tests are the shell scripts in `tests/` (publish first: `dotnet publish src/Arborist.CLI/Arborist.CLI.csproj -c Release`, then run each `tests/*.sh`); CI is `.github/workflows/release.yml` (publish + smoke tests per platform).
 
 ## Project conventions / constraints
 - Central package management is enabled (`Directory.Packages.props`, `ManagePackageVersionsCentrally=true`). Add package versions in `Directory.Packages.props` and reference with `PackageReference` (no `Version` in csproj).

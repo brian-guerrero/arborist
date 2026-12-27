@@ -9,7 +9,6 @@ using Arborist.CLI.Navigation;
 using Arborist.CLI.Open;
 using Arborist.CLI.Output;
 using Arborist.CLI.Prune;
-using Arborist.CLI.State;
 using Arborist.CLI.Status;
 using Arborist.CLI.Sync;
 using Arborist.CLI.Ui;
@@ -38,7 +37,7 @@ try
     // With no arguments on a TTY, arb opens the interactive status view.
     if (options.Command is null && ArbUi.IsInteractive && !options.Json)
     {
-        return ArbUi.StatusView(options, config);
+        return StatusDashboard.Show(options, config);
     }
 
     return (options.Command, options.SubCommand) switch

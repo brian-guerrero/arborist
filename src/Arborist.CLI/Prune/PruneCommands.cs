@@ -107,7 +107,7 @@ internal static class PruneCommands
 {
     public static int Prune(CliOptions options, ArboristConfig config)
     {
-        bool apply = options.Has("--apply");
+        bool apply = options.Has("--apply") && !options.DryRun;
         bool keepBranch = options.Has("--keep-branch");
         bool forceLocalCommits = options.Has("--force-local-commits");
         bool offline = options.Has("--offline");
@@ -115,208 +115,81 @@ internal static class PruneCommands
 
         using StateStore store = StateStore.OpenForWrite();
         ForestDocument document = store.Load();
-        List<PruneCandidate> candidates = [];
-        List<PruneSkipped> skipped = [];
+
+        // The full review model: every grove, every tree, with its prune reason and lock state.
+        List<PruneGroveModel> groves = BuildGroveModels(document, config, staleAge, offline, forceLocalCommits);
+        List<PruneCandidate> candidates = groves
+            .SelectMany(g => g.Trees)
+            .Where(t => t.Candidate)
+            .Select(ToCandidate)
+            .ToList();
+
         List<string> removed = [];
+        List<PruneSkipped> skipped = [];
         List<string> partial = [];
         List<string> warnings = [];
         List<UndoEntry> undoEntries = [];
-        Dictionary<string, string> headCommits = [];
-        List<(GroveEntry Grove, List<(PruneCandidate Candidate, string? SkipReason)> Decisions)> evaluated = [];
 
-        foreach (GroveEntry grove in document.Groves)
-        {
-            List<(PruneCandidate Candidate, string? SkipReason)> decisions = [];
-            foreach (string repoName in grove.Repos)
-            {
-                string treePath = ForestPaths.TreePath(document, config, grove, repoName);
-                RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
-                decisions.Add(Evaluate(document, config, grove, repoName, repo, treePath, staleAge, offline, forceLocalCommits));
-            }
+        // AC-Q8: the review screen replaces the dry-run listing on a TTY. Without --apply it
+        // stays a dry run: the typed 'y' only shows the plan (AC-P1); with --apply the typed
+        // 'y' removes exactly the ticked trees.
+        bool interactive = groves.Count > 0
+            && !options.Has("--yes")
+            && Ui.ArbUi.CanPrompt(options);
 
-            evaluated.Add((grove, decisions));
-            foreach (var (candidate, skipReason) in decisions)
-            {
-                if (candidate.Reason.Length == 0)
-                {
-                    continue;
-                }
-
-                candidates.Add(candidate);
-                if (skipReason is not null)
-                {
-                    skipped.Add(new PruneSkipped
-                    {
-                        Grove = grove.Name,
-                        Repo = candidate.Repo,
-                        Path = candidate.Path,
-                        Why = skipReason,
-                    });
-                }
-            }
-        }
-
-        // AC-Q8: interactive prune review with a typed confirmation; no removal is a single click.
         HashSet<string>? approved = null;
-        if (apply && candidates.Count > 0 && !options.Has("--yes") && Ui.ArbUi.CanPrompt(options))
+        if (interactive)
         {
-            approved = Ui.ArbUi.ReviewPrune(candidates, options, config);
+            approved = Ui.PruneReview.Show(groves, dryRun: !apply, options, config);
             if (approved is null)
             {
                 OutputWriter.WriteMessage("Prune cancelled.", options.Quiet);
                 return 0;
             }
+
+            if (!apply)
+            {
+                PrintPlan(groves, approved, options);
+                return 0;
+            }
+        }
+        else
+        {
+            // Non-interactive JSON/text contract: locked candidates are reported as skipped.
+            foreach (PruneTreeModel tree in groves.SelectMany(g => g.Trees).Where(t => t.Candidate && t.Locked))
+            {
+                skipped.Add(new PruneSkipped
+                {
+                    Grove = tree.Grove,
+                    Repo = tree.Repo,
+                    Path = tree.Path,
+                    Why = SkipWhy(tree),
+                });
+            }
         }
 
         if (apply)
         {
-            foreach ((GroveEntry grove, List<(PruneCandidate Candidate, string? SkipReason)> decisions) in evaluated)
+            if (approved is not null)
             {
-                foreach (var (candidate, _) in decisions)
-                {
-                    if (candidate.Reason.Length > 0 && !headCommits.ContainsKey(candidate.Path))
-                    {
-                        headCommits[candidate.Path] = GitCli.Run(candidate.Path, "rev-parse", "HEAD").StdOut;
-                    }
-                }
-
-                bool removable = decisions.All(d => d.Candidate.Reason.Length > 0
-                    && d.SkipReason is null
-                    && (approved is null || approved.Contains(d.Candidate.Path)));
-                if (!removable)
-                {
-                    if (decisions.Any(d => d.Candidate.Reason.Length > 0
-                            && (approved is null || approved.Contains(d.Candidate.Path))))
-                    {
-                        partial.Add(grove.Name);
-                    }
-
-                    continue;
-                }
-
-                // AC-X3/X4: a grove.pruning hook can block the removal of this grove.
-                Extensions.ExtensionRunner.RunEvent(
-                    Extensions.ExtensionEvents.GrovePruning,
-                    new Extensions.ExtensionContext { Document = document, Config = config, Grove = grove },
-                    warnings);
-
-                foreach (var (candidate, _) in decisions)
-                {
-                    RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, candidate.Repo, StringComparison.OrdinalIgnoreCase));
-                    string repoRoot = repo?.Path ?? candidate.Path;
-                    if (candidate.Reason != "missing" && Directory.Exists(candidate.Path))
-                    {
-                        GitResult remove = GitCli.WorktreeRemove(repoRoot, candidate.Path);
-                        if (remove.ExitCode != 0)
-                        {
-                            warnings.Add($"Could not remove {candidate.Path}: {FirstLine(remove.StdErr)}");
-                            continue;
-                        }
-                    }
-
-                    if (!keepBranch && repoRoot != candidate.Path)
-                    {
-                        GitResult branch = GitCli.Run(repoRoot, "branch", "-d", candidate.Branch);
-                        if (branch.ExitCode != 0)
-                        {
-                            warnings.Add($"Worktree {candidate.Path} was removed, but branch {candidate.Branch} was kept: {FirstLine(branch.StdErr)}");
-                        }
-                    }
-
-                    removed.Add(candidate.Path);
-                    undoEntries.Add(new UndoEntry
-                    {
-                        Grove = grove.Name,
-                        Repo = candidate.Repo,
-                        Path = candidate.Path,
-                        Branch = candidate.Branch,
-                        RepoRoot = repo?.Path,
-                        Commit = headCommits.GetValueOrDefault(candidate.Path),
-                    });
-                }
-
-                if (removed.Count > 0)
-                {
-                    string grovePath = ForestPaths.GrovePath(document, config, grove);
-                    if (Directory.Exists(grovePath) && !Directory.EnumerateFileSystemEntries(grovePath).Any())
-                    {
-                        Directory.Delete(grovePath);
-                    }
-
-                    // AC-X3: grove.pruned runs after a grove is removed.
-                    Extensions.ExtensionRunner.RunEvent(
-                        Extensions.ExtensionEvents.GrovePruned,
-                        new Extensions.ExtensionContext { Document = document, Config = config, Grove = grove },
-                        warnings);
-                }
+                // Interactive: remove exactly the ticked trees; a grove folder goes when its
+                // last tree goes, and the remaining trees stay (the user picked the subset).
+                ApplyApproved(document, config, groves, approved, keepBranch, forceLocalCommits, removed, skipped, partial, warnings, undoEntries);
+            }
+            else
+            {
+                // Non-interactive: AC-P3 — a grove is removed only when all its trees are
+                // removable; otherwise it is left intact and reported as partial.
+                ApplyWholeGroves(document, config, groves, keepBranch, removed, skipped, partial, warnings, undoEntries);
             }
         }
 
         if (apply && removed.Count > 0)
         {
-            List<GroveEntry> remaining = [];
-            foreach (GroveEntry grove in document.Groves)
-            {
-                GroveEntry copy = new()
-                {
-                    Name = grove.Name,
-                    Slug = grove.Slug,
-                    Created = grove.Created,
-                    Repos = grove.Repos.Where(r => !removed.Contains(ForestPaths.TreePath(document, config, grove, r))).ToList(),
-                };
-                if (copy.Repos.Count > 0)
-                {
-                    remaining.Add(copy);
-                }
-            }
-
-            document.Groves = remaining;
-            SaveUndo(store.Home, undoEntries);
-            store.Save(document);
+            SaveState(store, document, config, groves, removed, undoEntries);
         }
 
-        if (options.Json)
-        {
-            OutputWriter.WriteJson(
-                new PruneResult
-                {
-                    DryRun = !apply,
-                    Removed = removed,
-                    Skipped = skipped,
-                    Candidates = candidates,
-                    Partial = partial,
-                    Warnings = warnings,
-                },
-                PruneJsonContext.Default.PruneResult);
-        }
-        else
-        {
-            foreach (PruneCandidate candidate in candidates)
-            {
-                OutputWriter.WriteMessage($"{(apply ? "Removed" : "Candidate")}: {candidate.Grove}/{candidate.Repo} ({candidate.Reason}, safe={candidate.Safe}) {candidate.Path}", options.Quiet);
-            }
-
-            foreach (PruneSkipped skip in skipped)
-            {
-                OutputWriter.WriteMessage($"Skipped {skip.Grove}/{skip.Repo}: {skip.Why}", options.Quiet);
-            }
-
-            foreach (string name in partial)
-            {
-                OutputWriter.WriteMessage($"Partial grove: {name} was left intact.", options.Quiet);
-            }
-
-            foreach (string warning in warnings)
-            {
-                OutputWriter.WriteMessage($"warning: {warning}", options.Quiet);
-            }
-
-            if (candidates.Count == 0)
-            {
-                OutputWriter.WriteMessage("No prune candidates.", options.Quiet);
-            }
-        }
-
+        WriteOutput(options, apply, interactive, candidates, removed, skipped, partial, warnings);
         return 0;
     }
 
@@ -421,40 +294,74 @@ internal static class PruneCommands
         return 0;
     }
 
-    private static (PruneCandidate Candidate, string? SkipReason) Evaluate(
+    /// <summary>
+    /// Evaluates every tree of every grove in parallel (mirroring the status build) and returns
+    /// the groves in forest order with each tree's prune reason and lock state.
+    /// </summary>
+    private static List<PruneGroveModel> BuildGroveModels(
         ForestDocument document,
         ArboristConfig config,
-        GroveEntry grove,
-        string repoName,
-        RepoEntry? repo,
-        string treePath,
         TimeSpan staleAge,
         bool offline,
         bool forceLocalCommits)
     {
-        TreeInfo? info = GitCli.ReadTreeInfo(treePath, repo?.DefaultBranch);
-        PruneCandidate candidate = new()
-        {
-            Grove = grove.Name,
-            Repo = repoName,
-            Path = treePath,
-            Branch = info?.Branch ?? string.Empty,
-            Reason = string.Empty,
-            Safe = false,
-        };
+        List<(GroveEntry Grove, string RepoName)> items = document.Groves
+            .Where(g => g.Repos.Count > 0)
+            .SelectMany(g => g.Repos.Select(r => (g, r)))
+            .ToList();
 
-        if (info is null)
+        Dictionary<(string Grove, string Repo), PruneTreeModel> evaluated = items
+            .AsParallel()
+            .WithDegreeOfParallelism(Math.Min(8, Math.Max(1, items.Count)))
+            .Select(item =>
+            {
+                PruneTreeModel model = EvaluateTree(document, config, item.Grove, item.RepoName, staleAge, offline, forceLocalCommits);
+                return (Key: (item.Grove.Name, item.RepoName), Model: model);
+            })
+            .ToDictionary(x => x.Key, x => x.Model);
+
+        List<PruneGroveModel> groves = [];
+        foreach (GroveEntry grove in document.Groves.Where(g => g.Repos.Count > 0))
         {
-            return (candidate with { Reason = "missing", Safe = true }, null);
+            groves.Add(new PruneGroveModel
+            {
+                Name = grove.Name,
+                Slug = grove.Slug,
+                Path = ForestPaths.GrovePath(document, config, grove),
+                Trees = grove.Repos
+                    .Select(r => evaluated.TryGetValue((grove.Name, r), out PruneTreeModel? model)
+                        ? model
+                        : MissingTree(document, config, grove, r))
+                    .ToList(),
+            });
         }
 
-        string? whyUnsafe = UnsafeReason(info);
+        return groves;
+    }
+
+    private static PruneTreeModel EvaluateTree(
+        ForestDocument document,
+        ArboristConfig config,
+        GroveEntry grove,
+        string repoName,
+        TimeSpan staleAge,
+        bool offline,
+        bool forceLocalCommits)
+    {
+        string treePath = ForestPaths.TreePath(document, config, grove, repoName);
+        RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
+        TreeInfo? info = GitCli.ReadTreeInfo(treePath, repo?.DefaultBranch);
+        if (info is null)
+        {
+            return MissingTree(document, config, grove, repoName);
+        }
+
         PrInfo? pr = offline ? null : Status.StatusCommands.TryReadPr(repo, info.Branch);
         bool mergedSignal = pr?.State == "merged"
-            || IsMergedIntoDefault(repo, info.Branch)
+            || IsMergedIntoDefaultWithWork(repo, info.Branch)
             || BranchWasMerged(repo, info.Branch);
-        string reason = string.Empty;
 
+        string reason = string.Empty;
         if (mergedSignal && info.Ahead > 0 && !forceLocalCommits)
         {
             reason = "unsafe";
@@ -463,7 +370,7 @@ internal static class PruneCommands
         {
             reason = pr.State == "merged" ? "merged" : "pr-closed";
         }
-        else if (IsMergedIntoDefault(repo, info.Branch))
+        else if (IsMergedIntoDefaultWithWork(repo, info.Branch))
         {
             reason = "merged";
         }
@@ -472,24 +379,435 @@ internal static class PruneCommands
             reason = "stale";
         }
 
-        if (reason.Length == 0)
+        // Locks (AC-P2, AC-P6, AC-Q2): the review refuses to tick a tree whose removal could
+        // lose work, and says which flag or command unlocks it.
+        bool locked = false;
+        string lockWhy = string.Empty;
+        string unlockHint = string.Empty;
+        if (info.DirtyFiles > 0)
         {
-            return (candidate, null);
+            locked = true;
+            lockWhy = $"has {info.DirtyFiles} uncommitted file(s)";
+            unlockHint = $"commit or stash them, or run: arb grove remove {grove.Name} {repoName} --force";
+        }
+        else if (info.Ahead > 0 && !(mergedSignal && forceLocalCommits))
+        {
+            locked = true;
+            if (mergedSignal)
+            {
+                lockWhy = $"merged but has {info.Ahead} local commit(s)";
+                unlockHint = "rerun with --force-local-commits";
+            }
+            else
+            {
+                lockWhy = $"has {info.Ahead} unpushed commit(s)";
+                unlockHint = $"push them, or run: arb grove remove {grove.Name} {repoName} --force";
+            }
         }
 
-        candidate = candidate with { Reason = reason, Safe = whyUnsafe is null && reason != "unsafe" };
-        if (reason == "unsafe")
+        return new PruneTreeModel
         {
-            return (candidate, $"{repoName} in {grove.Name} was merged but has {info.Ahead} local commit(s); pass --force-local-commits to prune it.");
-        }
-
-        if (whyUnsafe is not null)
-        {
-            return (candidate, whyUnsafe);
-        }
-
-        return (candidate, null);
+            Grove = grove.Name,
+            Repo = repoName,
+            Path = treePath,
+            Branch = info.Branch,
+            Ahead = info.Ahead,
+            Behind = info.Behind,
+            DirtyFiles = info.DirtyFiles,
+            Reason = reason,
+            Locked = locked,
+            LockWhy = lockWhy,
+            UnlockHint = unlockHint,
+        };
     }
+
+    private static PruneTreeModel MissingTree(ForestDocument document, ArboristConfig config, GroveEntry grove, string repoName)
+        => new()
+        {
+            Grove = grove.Name,
+            Repo = repoName,
+            Path = ForestPaths.TreePath(document, config, grove, repoName),
+            Branch = string.Empty,
+            Ahead = 0,
+            Behind = 0,
+            DirtyFiles = 0,
+            Reason = "missing",
+            Locked = false,
+            LockWhy = string.Empty,
+            UnlockHint = string.Empty,
+        };
+
+    /// <summary>The interactive apply: removes exactly the ticked trees (AC-Q8).</summary>
+    private static void ApplyApproved(
+        ForestDocument document,
+        ArboristConfig config,
+        List<PruneGroveModel> groves,
+        HashSet<string> approved,
+        bool keepBranch,
+        bool forceLocalCommits,
+        List<string> removed,
+        List<PruneSkipped> skipped,
+        List<string> partial,
+        List<string> warnings,
+        List<UndoEntry> undoEntries)
+    {
+        foreach (PruneGroveModel grove in groves)
+        {
+            List<PruneTreeModel> selected = grove.Trees.Where(t => approved.Contains(t.Path)).ToList();
+            if (selected.Count == 0)
+            {
+                continue;
+            }
+
+            // The review may have been open a while: re-verify each tree right before removal so
+            // one that became dirty or gained commits in the meantime is skipped, not lost (AC-P2).
+            List<PruneTreeModel> passing = [];
+            foreach (PruneTreeModel tree in selected)
+            {
+                string? skip = ReVerify(document, tree, forceLocalCommits);
+                if (skip is not null)
+                {
+                    skipped.Add(new PruneSkipped
+                    {
+                        Grove = tree.Grove,
+                        Repo = tree.Repo,
+                        Path = tree.Path,
+                        Why = skip,
+                    });
+                }
+                else
+                {
+                    passing.Add(tree);
+                }
+            }
+
+            if (passing.Count == 0)
+            {
+                continue;
+            }
+
+            bool wholeGrove = passing.Count == grove.Trees.Count;
+            if (wholeGrove)
+            {
+                // AC-X3/X4: a grove.pruning hook can block the removal of this grove.
+                RunGroveEvent(document, config, grove, Extensions.ExtensionEvents.GrovePruning, warnings);
+            }
+
+            foreach (PruneTreeModel tree in passing)
+            {
+                RemoveTree(document, tree, keepBranch, removed, warnings, undoEntries);
+            }
+
+            if (wholeGrove && grove.Trees.All(t => removed.Contains(t.Path)))
+            {
+                CleanupGroveFolder(grove, warnings);
+                RunGroveEvent(document, config, grove, Extensions.ExtensionEvents.GrovePruned, warnings);
+            }
+            else
+            {
+                partial.Add(grove.Name);
+            }
+        }
+    }
+
+    /// <summary>The non-interactive apply: whole groves only, all-or-nothing (AC-P3).</summary>
+    private static void ApplyWholeGroves(
+        ForestDocument document,
+        ArboristConfig config,
+        List<PruneGroveModel> groves,
+        bool keepBranch,
+        List<string> removed,
+        List<PruneSkipped> skipped,
+        List<string> partial,
+        List<string> warnings,
+        List<UndoEntry> undoEntries)
+    {
+        foreach (PruneGroveModel grove in groves)
+        {
+            if (!grove.Trees.Any(t => t.Candidate && !t.Locked))
+            {
+                continue;
+            }
+
+            if (grove.Trees.Any(t => !t.Candidate || t.Locked))
+            {
+                partial.Add(grove.Name);
+                continue;
+            }
+
+            // AC-X3/X4: a grove.pruning hook can block the removal of this grove.
+            RunGroveEvent(document, config, grove, Extensions.ExtensionEvents.GrovePruning, warnings);
+
+            foreach (PruneTreeModel tree in grove.Trees)
+            {
+                RemoveTree(document, tree, keepBranch, removed, warnings, undoEntries);
+            }
+
+            if (grove.Trees.Any(t => removed.Contains(t.Path)))
+            {
+                CleanupGroveFolder(grove, warnings);
+                RunGroveEvent(document, config, grove, Extensions.ExtensionEvents.GrovePruned, warnings);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Re-checks a tree the user ticked, immediately before removal. Returns null when it may be
+    /// removed, or the reason it must be skipped (AC-P2: --apply never loses work).
+    /// </summary>
+    private static string? ReVerify(ForestDocument document, PruneTreeModel tree, bool forceLocalCommits)
+    {
+        RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, tree.Repo, StringComparison.OrdinalIgnoreCase));
+        TreeInfo? info = GitCli.ReadTreeInfo(tree.Path, repo?.DefaultBranch);
+        if (info is null)
+        {
+            return null;
+        }
+
+        if (info.DirtyFiles > 0)
+        {
+            return $"{tree.Repo} in {tree.Grove} has {info.DirtyFiles} uncommitted file(s); it changed after the review, so it was not pruned.";
+        }
+
+        if (info.Ahead > 0)
+        {
+            bool merged = tree.Reason is "merged" or "unsafe"
+                || IsMergedIntoDefaultWithWork(repo, info.Branch)
+                || BranchWasMerged(repo, info.Branch);
+            if (!(merged && forceLocalCommits))
+            {
+                return $"{tree.Repo} in {tree.Grove} has {info.Ahead} unpushed commit(s); it changed after the review, so it was not pruned.";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Removes one tree's worktree (and its branch, unless --keep-branch) and records
+    /// the undo entry. Returns false when git refused, leaving the tree in place.</summary>
+    private static bool RemoveTree(
+        ForestDocument document,
+        PruneTreeModel tree,
+        bool keepBranch,
+        List<string> removed,
+        List<string> warnings,
+        List<UndoEntry> undoEntries)
+    {
+        RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, tree.Repo, StringComparison.OrdinalIgnoreCase));
+        string repoRoot = repo?.Path ?? tree.Path;
+
+        // The undo entry needs the head commit before the worktree disappears (AC-P5).
+        string? commit = null;
+        if (Directory.Exists(tree.Path))
+        {
+            GitResult head = GitCli.Run(tree.Path, "rev-parse", "HEAD");
+            if (head.ExitCode == 0)
+            {
+                commit = head.StdOut;
+            }
+        }
+
+        if (tree.Reason != "missing" && Directory.Exists(tree.Path))
+        {
+            GitResult remove = GitCli.WorktreeRemove(repoRoot, tree.Path);
+            if (remove.ExitCode != 0)
+            {
+                warnings.Add($"Could not remove {tree.Path}: {FirstLine(remove.StdErr)}");
+                return false;
+            }
+        }
+
+        if (!keepBranch
+            && repoRoot != tree.Path
+            && tree.Branch.Length > 0
+            && !tree.Branch.StartsWith("HEAD", StringComparison.Ordinal))
+        {
+            GitResult branch = GitCli.Run(repoRoot, "branch", "-d", tree.Branch);
+            if (branch.ExitCode != 0)
+            {
+                warnings.Add($"Worktree {tree.Path} was removed, but branch {tree.Branch} was kept: {FirstLine(branch.StdErr)}");
+            }
+        }
+
+        removed.Add(tree.Path);
+        undoEntries.Add(new UndoEntry
+        {
+            Grove = tree.Grove,
+            Repo = tree.Repo,
+            Path = tree.Path,
+            Branch = tree.Branch,
+            RepoRoot = repo?.Path,
+            Commit = commit,
+        });
+        return true;
+    }
+
+    /// <summary>
+    /// Deletes the arb-owned files in a fully pruned grove folder (.arborist metadata and
+    /// generated workspace files) and the folder itself when nothing else is left.
+    /// </summary>
+    private static void CleanupGroveFolder(PruneGroveModel grove, List<string> warnings)
+        => Grove.GroveFolder.Cleanup(grove.Path, warnings);
+
+    private static void SaveState(
+        StateStore store,
+        ForestDocument document,
+        ArboristConfig config,
+        List<PruneGroveModel> groves,
+        List<string> removed,
+        List<UndoEntry> undoEntries)
+    {
+        List<GroveEntry> remaining = [];
+        foreach (GroveEntry grove in document.Groves)
+        {
+            GroveEntry copy = new()
+            {
+                Name = grove.Name,
+                Slug = grove.Slug,
+                Created = grove.Created,
+                Repos = grove.Repos.Where(r => !removed.Contains(ForestPaths.TreePath(document, config, grove, r))).ToList(),
+            };
+            if (copy.Repos.Count > 0)
+            {
+                remaining.Add(copy);
+            }
+        }
+
+        document.Groves = remaining;
+        SaveUndo(store.Home, undoEntries);
+        store.Save(document);
+    }
+
+    /// <summary>The dry-run plan shown after the typed 'y' on a no-flags prune (AC-P1).</summary>
+    private static void PrintPlan(List<PruneGroveModel> groves, HashSet<string> approved, CliOptions options)
+    {
+        List<PruneTreeModel> selected = groves
+            .SelectMany(g => g.Trees)
+            .Where(t => approved.Contains(t.Path))
+            .ToList();
+        if (selected.Count == 0)
+        {
+            OutputWriter.WriteMessage("Nothing was ticked; the dry run shows no removals.", options.Quiet);
+            return;
+        }
+
+        foreach (IGrouping<string, PruneTreeModel> group in selected.GroupBy(t => t.Grove))
+        {
+            PruneGroveModel grove = groves.First(g => g.Name == group.Key);
+            string header = grove.Trees.Count == group.Count()
+                ? $"Would remove grove {group.Key}:"
+                : $"Would remove {group.Count()} of {grove.Trees.Count} tree(s) in grove {group.Key} (the rest stay):";
+            OutputWriter.WriteMessage(header, options.Quiet);
+            foreach (PruneTreeModel tree in group)
+            {
+                string reason = tree.Reason.Length > 0 ? tree.Reason : "selected manually";
+                OutputWriter.WriteMessage($"  {tree.Repo} ({reason}) {tree.Path}", options.Quiet);
+            }
+        }
+
+        OutputWriter.WriteMessage("Dry run: nothing was removed. Run arb prune --apply to remove the ticked trees.", options.Quiet);
+    }
+
+    private static void WriteOutput(
+        CliOptions options,
+        bool apply,
+        bool interactive,
+        List<PruneCandidate> candidates,
+        List<string> removed,
+        List<PruneSkipped> skipped,
+        List<string> partial,
+        List<string> warnings)
+    {
+        if (options.Json)
+        {
+            OutputWriter.WriteJson(
+                new PruneResult
+                {
+                    DryRun = !apply,
+                    Removed = removed,
+                    Skipped = skipped,
+                    Candidates = candidates,
+                    Partial = partial,
+                    Warnings = warnings,
+                },
+                PruneJsonContext.Default.PruneResult);
+            return;
+        }
+
+        if (interactive)
+        {
+            foreach (string path in removed)
+            {
+                OutputWriter.WriteMessage($"Removed: {path}", options.Quiet);
+            }
+
+            if (removed.Count == 0 && skipped.Count == 0)
+            {
+                OutputWriter.WriteMessage("No trees were removed.", options.Quiet);
+            }
+        }
+        else
+        {
+            foreach (PruneCandidate candidate in candidates)
+            {
+                OutputWriter.WriteMessage($"{(apply ? "Removed" : "Candidate")}: {candidate.Grove}/{candidate.Repo} ({candidate.Reason}, safe={candidate.Safe}) {candidate.Path}", options.Quiet);
+            }
+
+            if (candidates.Count == 0)
+            {
+                OutputWriter.WriteMessage("No prune candidates.", options.Quiet);
+            }
+        }
+
+        foreach (PruneSkipped skip in skipped)
+        {
+            OutputWriter.WriteMessage($"Skipped {skip.Grove}/{skip.Repo}: {skip.Why}", options.Quiet);
+        }
+
+        foreach (string name in partial)
+        {
+            string note = interactive
+                ? $"{name} keeps its remaining trees."
+                : $"{name} was left intact.";
+            OutputWriter.WriteMessage($"Partial grove: {note}", options.Quiet);
+        }
+
+        foreach (string warning in warnings)
+        {
+            OutputWriter.WriteMessage($"warning: {warning}", options.Quiet);
+        }
+    }
+
+    private static void RunGroveEvent(
+        ForestDocument document,
+        ArboristConfig config,
+        PruneGroveModel grove,
+        string eventName,
+        List<string> warnings)
+    {
+        GroveEntry? entry = document.Groves.FirstOrDefault(g => string.Equals(g.Name, grove.Name, StringComparison.Ordinal));
+        Extensions.ExtensionRunner.RunEvent(
+            eventName,
+            new Extensions.ExtensionContext { Document = document, Config = config, Grove = entry },
+            warnings);
+    }
+
+    private static PruneCandidate ToCandidate(PruneTreeModel tree)
+        => new()
+        {
+            Grove = tree.Grove,
+            Repo = tree.Repo,
+            Path = tree.Path,
+            Branch = tree.Branch,
+            Reason = tree.Reason,
+            Safe = tree.Safe,
+        };
+
+    private static string SkipWhy(PruneTreeModel tree) => tree.Reason switch
+    {
+        "unsafe" => $"{tree.Repo} in {tree.Grove} was merged but has {tree.Ahead} local commit(s); pass --force-local-commits to prune it.",
+        _ => $"{tree.Repo} in {tree.Grove} {tree.LockWhy}.",
+    };
 
     private static bool BranchWasMerged(RepoEntry? repo, string branch)
     {
@@ -539,21 +857,6 @@ internal static class PruneCommands
         return false;
     }
 
-    private static string? UnsafeReason(TreeInfo info)
-    {
-        if (info.DirtyFiles > 0)
-        {
-            return $"has {info.DirtyFiles} uncommitted file(s)";
-        }
-
-        if (info.Ahead > 0)
-        {
-            return $"has {info.Ahead} unpushed commit(s)";
-        }
-
-        return null;
-    }
-
     private static bool IsMergedIntoDefault(RepoEntry? repo, string branch)
     {
         if (repo?.Path is null || !Directory.Exists(repo.Path) || string.IsNullOrWhiteSpace(repo.DefaultBranch)
@@ -565,6 +868,17 @@ internal static class PruneCommands
         GitResult check = GitCli.Run(repo.Path, "merge-base", "--is-ancestor", branch, repo.DefaultBranch);
         return check.ExitCode == 0;
     }
+
+    /// <summary>
+    /// AC-P1: the branch is merged into the default branch AND carried work of its own. A
+    /// zero-commit branch (still an old tip of the default branch, never advanced) is a fresh
+    /// grove, not a merged one, so it is not a candidate; only stale, a provider PR, or a
+    /// manual tick in the review can prune it.
+    /// </summary>
+    private static bool IsMergedIntoDefaultWithWork(RepoEntry? repo, string branch)
+        => IsMergedIntoDefault(repo, branch)
+            && !(repo is { Path: not null, DefaultBranch.Length: > 0 }
+                && GitCli.IsZeroCommitBranch(repo.Path, branch, repo.DefaultBranch));
 
     private static bool IsStale(string treePath, TimeSpan staleAge)
     {

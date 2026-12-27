@@ -387,6 +387,78 @@ internal static class GitCli
     public static bool IsAncestor(string repoRoot, string ancestor, string descendant)
         => Run(repoRoot, "merge-base", "--is-ancestor", ancestor, descendant).ExitCode == 0;
 
+    /// <summary>
+    /// AC-P1: true when a branch never carried work of its own, so it must not be offered as a
+    /// `merged` prune candidate: its reflog shows nothing but its creation (no commit, rebase,
+    /// pull, merge, amend, or cherry-pick ever advanced it), and its tip still sits on the
+    /// default branch's first-parent chain, so it is an old tip of the default branch rather
+    /// than work that landed through a merge. Conservative everywhere: a missing reflog, an
+    /// unreadable chain, or an off-chain tip reports false, so genuinely merged branches are
+    /// never mistaken for empty ones. An untouched grove can still become a candidate through
+    /// `stale`, a provider PR, or by ticking it manually in the review.
+    /// </summary>
+    public static bool IsZeroCommitBranch(string? repoRoot, string branch, string defaultBranch)
+    {
+        if (string.IsNullOrEmpty(repoRoot) || !Directory.Exists(repoRoot)
+            || string.IsNullOrWhiteSpace(branch) || branch.StartsWith("HEAD", StringComparison.Ordinal)
+            || string.IsNullOrWhiteSpace(defaultBranch))
+        {
+            return false;
+        }
+
+        GitResult reflog = Run(repoRoot, "reflog", "show", "--format=%H %gs", branch);
+        if (reflog.ExitCode != 0)
+        {
+            return false;
+        }
+
+        string[] entries = reflog.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (entries.Length == 0)
+        {
+            return false;
+        }
+
+        // The first entry's new oid is the current tip.
+        int space = entries[0].IndexOf(' ');
+        string tip = space > 0 ? entries[0][..space] : entries[0];
+
+        foreach (string entry in entries)
+        {
+            int subjectAt = entry.IndexOf(' ');
+            string subject = subjectAt >= 0 ? entry[(subjectAt + 1)..] : string.Empty;
+            if (subject.Contains("commit", StringComparison.Ordinal)
+                || subject.Contains("rebase", StringComparison.Ordinal)
+                || subject.Contains("pull", StringComparison.Ordinal)
+                || subject.Contains("merge", StringComparison.Ordinal)
+                || subject.Contains("amend", StringComparison.Ordinal)
+                || subject.Contains("cherry", StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        // The tip must be an old tip of the default branch, not a branch tip that entered the
+        // default history as a merge commit's second parent. Fresh branches sit near the top
+        // of the chain; anything older than the window is treated as carrying work (it would
+        // be a stale candidate anyway).
+        string baseRef = ResolveStartPoint(repoRoot, defaultBranch);
+        GitResult chain = Run(repoRoot, "rev-list", "--first-parent", "-n", "500", baseRef);
+        if (chain.ExitCode != 0)
+        {
+            return false;
+        }
+
+        foreach (string commit in chain.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (string.Equals(commit, tip, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static DateTimeOffset? LastCommitTime(string treePath)
     {
         GitResult result = Run(treePath, "log", "-1", "--format=%ct");

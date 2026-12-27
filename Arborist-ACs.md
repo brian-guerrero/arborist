@@ -60,12 +60,12 @@ Each criterion is testable from the command line. IDs are stable so tests and is
 - **AC-G1** `arb new <name> --repos a,b` creates one worktree per repository under `<forest>/<grove>/<repo>`, all on a branch named `<name>`, created from each repository’s default branch.
 - **AC-G2** If any step fails, `arb new` removes everything it created and leaves the forest unchanged.
 - **AC-G4** Grove names are unique within the forest; a duplicate name fails with exit code 3 and creates nothing.
-- **AC-G5** A grove can gain or lose a repository later with `arb grove add` and `arb grove remove`.
+- **AC-G5** A grove can gain or lose a repository later with `arb grove add` and `arb grove remove`. Removing the last tree removes the grove itself: its folder, its `.arborist` metadata, and its state entry go, and `grove.pruning`/`grove.pruned` hooks run as they do for prune.
 
 ### Navigation and shell
 
 - **AC-N1** `arb path <grove> [repo]` prints exactly one absolute directory on stdout and nothing else.
-- **AC-N2** After `arb init <shell>` output is installed, `arb go <grove>` changes the shell’s directory; with no argument it opens a fuzzy picker.
+- **AC-N2** After `arb init <shell>` output is installed, `arb go <grove>` changes the shell's directory; with no argument it opens a fuzzy picker — also through the wrapper, which passes `ARB_RESULT_FILE` and keeps the terminal attached to arb instead of capturing stdout (capturing stdout disables interactive views), then reads the chosen directory from that file and cds. The picker filters as you type using the same key normalization as `arb go` (AC-N7) plus the slug, shows the query and match count, lets Backspace edit the query, and fills in per-grove dirty badges from background git reads so it never blocks. `arb path` with no argument opens the same picker on a TTY.
 - **AC-N3** `arb go -` returns to the previously used grove.
 - **AC-N4** Fuzzy matching resolves a unique prefix without a picker, and a tie opens the picker.
 - **AC-N5** Shell init scripts exist for bash, zsh, fish, and PowerShell, each with tab completion for grove and repository names.
@@ -82,17 +82,17 @@ Each criterion is testable from the command line. IDs are stable so tests and is
 
 - **AC-S1** `arb status` shows, per tree: branch, ahead and behind counts, number of dirty files, and PR state when a provider is available.
 - **AC-S2** Status for a forest of 10 groves and 30 trees renders in under 1 second without network access.
-- **AC-S3** Network calls to a provider never block the first render; results fill in afterward or are skipped with `--offline`.
+- **AC-S3** Network calls to a provider never block the first render: the interactive dashboard renders from local git first and PR state fills in on later frames as results arrive; text and JSON output skip provider results it cannot get in time, and `--offline` skips them entirely.
 - **AC-S4** `arb prompt` prints a short segment (for example `feature-x ↑2 ●1`) in under 50 ms and prints nothing outside a grove.
 
 ### Prune
 
-- **AC-P1** `arb prune` without flags is a dry run that lists each candidate and the reason: `merged`, `pr-closed`, `stale`, or `missing`.
-- **AC-P2** `arb prune --apply` never removes a tree that has uncommitted changes or unpushed commits, and prints why each was skipped.
-- **AC-P3** A grove is removed only when all its trees are removable; otherwise it is left intact and reported as partial.
+- **AC-P1** `arb prune` without flags is a dry run that lists each candidate and the reason: `merged`, `pr-closed`, `stale`, or `missing`. A zero-commit branch — a fresh grove whose branch still sits on the default branch's first-parent chain and whose reflog shows nothing but its creation — is not a `merged` candidate; an untouched grove only becomes prunable through `stale`, a provider PR, or a manual tick in the review. On a TTY the dry run is the interactive review: every grove and tree is listed, safe candidates arrive pre-ticked, and the typed `y` at the confirm step only prints the exact removal plan and the command to apply it; nothing is removed without `--apply`.
+- **AC-P2** `arb prune --apply` never removes a tree that has uncommitted changes or unpushed commits, and prints why each was skipped. In the review such trees are listed but locked: they cannot be ticked, and the selected row shows the reason and the command or flag that unlocks it. Each ticked tree is re-verified right before removal, so a tree that became dirty after the review opened is skipped, not lost.
+- **AC-P3** Without a TTY (or with `--yes`), a grove is removed only when all its trees are removable; otherwise it is left intact and reported as `partial`. In the interactive review the ticked trees are removed exactly as ticked: a grove folder is deleted when its last ticked tree goes, and a grove that keeps some trees is reported as partial with its remaining trees intact.
 - **AC-P4** With `--keep-branch`, worktrees are removed and local branches stay.
 - **AC-P5** `arb undo` restores the trees removed by the most recent prune when their branches still exist.
-- **AC-P6** A grove whose PR is merged but whose branch still has local commits is listed as `unsafe`. `arb prune --apply` skips it unless `--force-local-commits` is passed.
+- **AC-P6** A grove whose PR is merged but whose branch still has local commits is listed as `unsafe`. `arb prune --apply` skips it unless `--force-local-commits` is passed, which also unlocks the tree in the review.
 
 ### Sync
 
@@ -121,8 +121,8 @@ Each criterion is testable from the command line. IDs are stable so tests and is
 - **AC-Q5** arb requires git 2.30 or newer, and `arb doctor` reports an older version with the fix.
 - **AC-Q6** There is no background daemon. `arb status` reads live git, and any cache is optional and disposable.
 - **AC-Q7** arb ships as a Native AOT binary for Linux, macOS, and Windows, with no runtime reflection. Every dependency, including the TOML parser, uses source generation. An AOT or trim warning fails the build, and GitHub Actions publishes and smoke-tests each platform’s binary.
-- **AC-Q8** In the first release, the grove picker, the new-grove repo selection, and the prune review support the mouse: click to select or tick, double-click to open, and the wheel to scroll. The keyboard always works too, and no action is reachable only by mouse. Prune and any removal always ask for confirmation, never a single click. Mouse reporting is on only when stdin and stdout are terminals, turns off with `--no-mouse` or `ui.mouse = false`, and the terminal is always restored on exit, error, or Ctrl+C.
-- **AC-Q9** Later releases add mouse support to the status dashboard, the sync and rebase results, the extensions list, and the herdr panes, along with a right-click context menu (open in IDE, copy path, prune). Mouse reporting blocks normal terminal text selection, so every screen offers a copy-path action.
+- **AC-Q8** In the first release, the grove picker, the new-grove repo selection, and the prune review support the mouse: click to select or tick, double-click to open (or, in the prune review, to reach the confirm step), and the wheel to scroll. The keyboard always works too, and no action is reachable only by mouse. The prune review lists every grove and tree: grove rows tick or untick all their removable trees, `g` ticks the selected row's grove, and locked trees cannot be ticked by either input. Prune and any removal always ask for a typed confirmation, never a single click or key. Mouse reporting is on only when stdin and stdout are terminals, turns off with `--no-mouse` or `ui.mouse = false`, and the terminal is always restored on exit, error, or Ctrl+C.
+- **AC-Q9** The status dashboard ships in the first release with the same rules as the other views: click selects, double-click opens the grove's IDE, the wheel scrolls, and the keyboard always works. It offers `r` refresh, `o`/Enter open, `s` sync, `p` prune review, `c` copy path, and `w` watch, with `--watch` auto-refreshing. Later releases add a right-click context menu (open in IDE, copy path, prune) and the same treatment for the sync and rebase results, the extensions list, and the herdr panes. Mouse reporting blocks normal terminal text selection, so every screen offers a copy-path action.
 
 ## CLI surface
 
@@ -143,7 +143,7 @@ The binary is `arb` (long name `arborist`). Daily commands are top-level verbs; 
 | `arb open [grove]` | Open IDE workspace | `--ide`, `--herdr` |
 | `arb sync [grove]` | Update trees from the default branch | `--merge`, `--rebase` |
 | arb rebase \[grove\] | Rebase each tree onto its default branch | --continue, --abort |
-| `arb prune` | Remove finished groves (dry run by default) | `--apply`, `--keep-branch`, `--older-than` |
+| `arb prune` | Remove finished groves (dry run by default; interactive review on a TTY) | `--apply`, `--keep-branch`, `--older-than`, `--force-local-commits` |
 | `arb undo` | Restore the last prune |  |
 | `arb prompt` | Short shell-prompt segment |  |
 | `arb skill install\|update\|uninstall` | Manage the Claude skill | `--project` |
@@ -213,7 +213,7 @@ Every `--json` command prints a single JSON object to stdout with a `schemaVersi
 
 | Integration | What arb provides | Contract |
 | --- | --- | --- |
-| Shell | `arb init <shell>` prints a wrapper function and completions | The wrapper intercepts `go` and `cd`, runs `command arb path ...`, then calls the shell’s `cd`. Everything else passes through unchanged. |
+| Shell | `arb init <shell>` prints a wrapper function and completions | The wrapper intercepts `go` and `cd`: it runs `command arb go`/`command arb path` with `ARB_RESULT_FILE` set to a temp file, keeps the terminal attached (never captures stdout, so the picker renders), then cds to the directory arb wrote there. Everything else passes through unchanged. `arb doctor` warns when an installed integration predates this protocol. |
 | Prompt | `arb prompt` | Prints a segment such as `feature-x ↑2 ●1`, or nothing outside a grove, in under 50 ms. |
 |  |  |  |
 |  |  |  |
@@ -465,7 +465,7 @@ Exit codes are part of the API and stay stable within a major version. Each erro
 - **Sync:** `arb sync` fetches and fast-forwards only, and `arb rebase` handles diverged trees (AC-D1, AC-D2), modeled on gh stack.
 - **herdr:** the integration lives in this repository under `integrations/herdr`, versioned with arb.
 - **Ecosystem:** herdr is the only first-class integration. lazygit, issue trackers, and other tools are extensions or recipes, so core has no lazygit code.
-- **Still open:** how the interactive views are built. Writing a small terminal layer directly (raw input, mouse reporting, redraw) keeps dependencies minimal, while a TUI library saves time. Whatever is chosen must satisfy AC-Q7 and AC-Q8 on all three platforms.
+- **Still open:** how the interactive views are built. Writing a small terminal layer directly (raw input, mouse reporting, redraw) keeps dependencies minimal, while a TUI library saves time. Whatever is chosen must satisfy AC-Q7 and AC-Q8 on all three platforms. *(Resolved in practice: the views are built on XenoAtom.Terminal.UI, which is source-generated and AOT-safe; the shared `ArbUi.Run` harness owns termios snapshot/restore, mouse toggles, and Ctrl+C/SIGTERM handling for every view.)*
 - **IDE:** with none configured, `arb open` detects installed IDEs, asks once, and saves the choice to `config.toml`.
 - **Prune:** merged-PR groves with local commits are listed as unsafe and skipped by default (AC-P6).
 - **Daemon:** none in v1. Status reads live git, with an optional disposable cache later (AC-Q6).

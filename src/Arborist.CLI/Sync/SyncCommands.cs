@@ -24,60 +24,10 @@ internal static class SyncCommands
 
         foreach (GroveEntry grove in groves)
         {
-            foreach (string repoName in grove.Repos)
-            {
-                string treePath = ForestPaths.TreePath(document, config, grove, repoName);
-                RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
-                if (!Directory.Exists(treePath))
-                {
-                    warnings.Add($"Tree {grove.Name}/{repoName} is missing at {treePath}.");
-                    continue;
-                }
-
-                GitResult fetch = GitCli.Fetch(treePath);
-                if (fetch.ExitCode != 0)
-                {
-                    warnings.Add($"Could not fetch {treePath}: {FirstLine(fetch.StdErr)}");
-                    continue;
-                }
-
-                if (options.Has("--rebase"))
-                {
-                    string rebaseTarget = StartPoint(repo);
-                    GitResult rebase = GitCli.Run(15000, treePath, "rebase", rebaseTarget);
-                    if (rebase.ExitCode == 0)
-                    {
-                        updated.Add(treePath);
-                    }
-                    else
-                    {
-                        diverged.Add(treePath);
-                        warnings.Add($"Conflict while rebasing {treePath}: {FirstLine(rebase.StdErr)}");
-                    }
-
-                    continue;
-                }
-
-                string fastForwardTarget = StartPoint(repo);
-                GitResult ff = options.Has("--merge")
-                    ? GitCli.Run(15000, treePath, "merge", "--no-edit", fastForwardTarget)
-                    : GitCli.Run(15000, treePath, "merge", "--ff-only", fastForwardTarget);
-                if (ff.ExitCode == 0)
-                {
-                    updated.Add(treePath);
-                }
-                else
-                {
-                    diverged.Add(treePath);
-                    warnings.Add($"{treePath} has diverged from its upstream; run arb rebase {grove.Name}.");
-                }
-            }
-
-            // AC-X3: grove.synced runs after arb sync finishes for a grove.
-            Extensions.ExtensionRunner.RunEvent(
-                Extensions.ExtensionEvents.GroveSynced,
-                new Extensions.ExtensionContext { Document = document, Config = config, Grove = grove },
-                warnings);
+            SyncGroveResult result = SyncGrove(document, config, grove, options.Has("--merge"), options.Has("--rebase"));
+            updated.AddRange(result.Updated);
+            diverged.AddRange(result.Diverged);
+            warnings.AddRange(result.Warnings);
         }
 
         string message = $"Updated {updated.Count} tree(s); {diverged.Count} diverged.";
@@ -102,6 +52,80 @@ internal static class SyncCommands
         }
 
         return diverged.Count > 0 ? 5 : 0;
+    }
+
+    /// <summary>
+    /// Fetches and updates every tree of one grove (AC-D1): fast-forward only by default,
+    /// --merge or --rebase opt into the other strategies. Never pushes. Returns the per-path
+    /// results so callers that cannot print (the interactive dashboard) can show them inline.
+    /// </summary>
+    public static SyncGroveResult SyncGrove(
+        ForestDocument document,
+        ArboristConfig config,
+        GroveEntry grove,
+        bool merge,
+        bool rebase)
+    {
+        List<string> updated = [];
+        List<string> diverged = [];
+        List<string> warnings = [];
+
+        foreach (string repoName in grove.Repos)
+        {
+            string treePath = ForestPaths.TreePath(document, config, grove, repoName);
+            RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
+            if (!Directory.Exists(treePath))
+            {
+                warnings.Add($"Tree {grove.Name}/{repoName} is missing at {treePath}.");
+                continue;
+            }
+
+            GitResult fetch = GitCli.Fetch(treePath);
+            if (fetch.ExitCode != 0)
+            {
+                warnings.Add($"Could not fetch {treePath}: {FirstLine(fetch.StdErr)}");
+                continue;
+            }
+
+            if (rebase)
+            {
+                string rebaseTarget = StartPoint(repo);
+                GitResult rebaseResult = GitCli.Run(15000, treePath, "rebase", rebaseTarget);
+                if (rebaseResult.ExitCode == 0)
+                {
+                    updated.Add(treePath);
+                }
+                else
+                {
+                    diverged.Add(treePath);
+                    warnings.Add($"Conflict while rebasing {treePath}: {FirstLine(rebaseResult.StdErr)}");
+                }
+
+                continue;
+            }
+
+            string fastForwardTarget = StartPoint(repo);
+            GitResult ff = merge
+                ? GitCli.Run(15000, treePath, "merge", "--no-edit", fastForwardTarget)
+                : GitCli.Run(15000, treePath, "merge", "--ff-only", fastForwardTarget);
+            if (ff.ExitCode == 0)
+            {
+                updated.Add(treePath);
+            }
+            else
+            {
+                diverged.Add(treePath);
+                warnings.Add($"{treePath} has diverged from its upstream; run arb rebase {grove.Name}.");
+            }
+        }
+
+        // AC-X3: grove.synced runs after arb sync finishes for a grove.
+        Extensions.ExtensionRunner.RunEvent(
+            Extensions.ExtensionEvents.GroveSynced,
+            new Extensions.ExtensionContext { Document = document, Config = config, Grove = grove },
+            warnings);
+
+        return new SyncGroveResult([.. updated], [.. diverged], [.. warnings]);
     }
 
     public static int Rebase(CliOptions options, ArboristConfig config)
@@ -309,6 +333,9 @@ internal sealed class SyncResult
     [JsonPropertyName("warnings")]
     public List<string> Warnings { get; init; } = [];
 }
+
+/// <summary>Per-grove sync outcome (AC-D1) for callers that show results inline.</summary>
+internal sealed record SyncGroveResult(List<string> Updated, List<string> Diverged, List<string> Warnings);
 
 [JsonSerializable(typeof(SyncResult))]
 internal partial class SyncJsonContext : JsonSerializerContext;

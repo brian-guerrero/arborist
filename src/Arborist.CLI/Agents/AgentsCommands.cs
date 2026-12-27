@@ -193,10 +193,7 @@ internal static class AgentsCommands
 
         foreach (string shell in new[] { "bash", "zsh", "fish", "pwsh" })
         {
-            if (!ShellHasIntegration(shell))
-            {
-                warnings.Add($"Shell integration for {shell} was not found; run arb init {shell} and source the output.");
-            }
+            CheckShellIntegration(shell, warnings);
         }
 
         foreach (string optional in new[] { "gh", "herdr", "code", "rider" })
@@ -233,7 +230,7 @@ internal static class AgentsCommands
         File.WriteAllText(referencePath, ReferenceMd);
     }
 
-    private static bool ShellHasIntegration(string shell)
+    private static void CheckShellIntegration(string shell, List<string> warnings)
     {
         string userHome = StateStore.ExpandHome("~");
         string[] paths = shell switch
@@ -244,7 +241,21 @@ internal static class AgentsCommands
             "pwsh" => [Path.Combine(userHome, ".config", "powershell", "Microsoft.PowerShell_profile.ps1")],
             _ => [],
         };
-        return paths.Any(p => File.Exists(p) && File.ReadAllText(p).Contains("arborist shell integration", StringComparison.Ordinal));
+
+        string? installed = paths.FirstOrDefault(p => File.Exists(p) && File.ReadAllText(p).Contains("arborist shell integration", StringComparison.Ordinal));
+        if (installed is null)
+        {
+            warnings.Add($"Shell integration for {shell} was not found; run arb init {shell} and source the output.");
+            return;
+        }
+
+        // The wrapper only recently stopped capturing stdout (which hid the go picker); an
+        // integration without the result-file protocol is from an older arb and should be
+        // refreshed (AC-N2).
+        if (!File.ReadAllText(installed).Contains("ARB_RESULT_FILE", StringComparison.Ordinal))
+        {
+            warnings.Add($"Shell integration for {shell} is from an older arb (no ARB_RESULT_FILE protocol); run arb init {shell} and source the output, or `arb go` will not open the picker.");
+        }
     }
 }
 

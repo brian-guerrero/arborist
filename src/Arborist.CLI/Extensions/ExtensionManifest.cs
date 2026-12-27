@@ -44,7 +44,7 @@ internal sealed class ExtensionHook
     public int? TimeoutSeconds { get; set; }
 }
 
-/// <summary>An on-demand command invoked with `arb x <extension> <command>`.</summary>
+/// <summary>An on-demand command invoked with arb x &lt;extension&gt; &lt;command&gt;.</summary>
 internal sealed class ExtensionCommandSpec
 {
     [JsonPropertyName("name")]

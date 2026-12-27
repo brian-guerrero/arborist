@@ -20,6 +20,13 @@ internal static class StatusCommands
             throw CommandLine.UsageError("--watch requires a TTY.");
         }
 
+        // The CLI table promises "interactive on a TTY": the dashboard replaces the text
+        // rendering when both stdin and stdout are terminals and --json is absent.
+        if (!options.Json && Ui.ArbUi.IsInteractive)
+        {
+            return Ui.StatusDashboard.Show(options, config);
+        }
+
         do
         {
             using StateStore store = StateStore.OpenReadOnly();
@@ -253,7 +260,8 @@ internal static class StatusCommands
         if (repo?.Path is not null && Directory.Exists(repo.Path) && !string.IsNullOrWhiteSpace(repo.DefaultBranch))
         {
             string baseBranch = GitCli.ResolveStartPoint(repo.Path, repo.DefaultBranch);
-            if (GitCli.IsAncestor(treePath, "HEAD", baseBranch))
+            if (GitCli.IsAncestor(treePath, "HEAD", baseBranch)
+                && !GitCli.IsZeroCommitBranch(repo.Path, info.Branch, repo.DefaultBranch))
             {
                 reason = "merged";
             }
