@@ -42,12 +42,29 @@ internal static class GroveCommands
         }
         else
         {
+            // "arb new k --repos a, b" arrives as value "a," plus positional "b": without this
+            // check the list silently loses "b" (or worse, "b" becomes the grove slug).
+            string trimmed = repoList.TrimEnd();
+            if (trimmed.EndsWith(',', StringComparison.Ordinal))
+            {
+                string? next = options.Positionals.ElementAtOrDefault(2);
+                throw CommandLine.UsageError(next is null
+                    ? "Option '--repos' ended with a comma, so its last repository name is empty."
+                    : $"Option '--repos' ended with a comma: the shell split the list, and '{next}' arrived as a separate argument (it would become the grove slug). Pass the list as one argument: --repos {trimmed.TrimEnd(',')},{next}");
+            }
+
             repoNames = repoList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         }
 
         if (repoNames.Length == 0)
         {
             throw CommandLine.UsageError("--repos must list at least one registered repository.");
+        }
+
+        if (options.Positionals.Count > 3)
+        {
+            throw CommandLine.UsageError(
+                $"Unexpected argument '{options.Positionals[3]}'. arb new takes <key> and an optional [slug].");
         }
 
         EnsureUniqueGrove(document, config, key);

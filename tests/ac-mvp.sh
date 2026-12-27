@@ -145,6 +145,20 @@ assert_eq "$code" "7" "AC-G2 missing repo exit"
 [[ ! -d "$FOREST/rollback" ]] || fail "AC-G2 rollback left folder behind"
 pass "AC-G2: failed arb new leaves no folder or worktree behind"
 
+# AC-G1: a shell-split --repos list ("--repos a, b") is refused, not silently
+# turned into repos=[a] with slug "b" (regression: themes --repos shortnr, shortnr-themes)
+set +e
+"$ARB" new split --repos repo-a, repo-b --json >"$TMP/split.json" 2>/dev/null
+code=$?
+set -e
+assert_eq "$code" "2" "AC-G1 split list exit code"
+assert_eq "$(jq -r '.error.code' "$TMP/split.json")" "bad-usage" "AC-G1 split list error code"
+assert_contains "$(jq -r '.error.message' "$TMP/split.json")" "--repos repo-a,repo-b" "AC-G1 split list fix-it form"
+[[ ! -d "$FOREST/split" ]] || fail "AC-G1 split list must not create a grove"
+"$ARB" new spaced --repos "repo-a, repo-b" --json >/dev/null
+[[ -d "$FOREST/spaced/repo-a" && -d "$FOREST/spaced/repo-b" ]] || fail "AC-G1 quoted list with spaces must work"
+pass "AC-G1: shell-split --repos refused with exit 2 and the one-argument form; quoted spaced list still works"
+
 # AC-G5: grove add / remove and dirty-tree safety
 "$ARB" new solo --repos repo-a --json >/dev/null
 "$ARB" grove add solo repo-b --json >/dev/null
