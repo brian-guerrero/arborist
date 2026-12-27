@@ -17,7 +17,7 @@ env:
 
 jobs:
   build:
-    name: build-and-smoke (${{ matrix.os }})
+    name: build-and-smoke (${{ matrix.rid }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,9 +32,12 @@ jobs:
           - os: macos-latest
             rid: osx-arm64
             binary: arb
-          - os: macos-13
+          # macos-13 (Intel) was retired on 2025-12-04; osx-x64 cross-compiles on the
+          # arm64 runner and its binary is smoke-tested through Rosetta 2.
+          - os: macos-latest
             rid: osx-x64
             binary: arb
+            rosetta: true
           - os: windows-latest
             rid: win-x64
             binary: arb.exe
@@ -54,6 +57,10 @@ jobs:
           --self-contained true
           /p:PublishAot=true
           /p:TreatWarningsAsErrors=true
+
+      - name: Install Rosetta 2 (to run the cross-compiled x64 binary)
+        if: matrix.rosetta == true
+        run: softwareupdate --install-rosetta --agree-to-license
 
       - name: Smoke test (POSIX)
         if: runner.os != 'Windows'
