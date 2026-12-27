@@ -40,10 +40,10 @@ jobs:
             binary: arb.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '11.0.x'
 
@@ -62,7 +62,10 @@ jobs:
           set -euo pipefail
           export ARB="$PWD/src/Arborist.CLI/bin/Release/net11.0/${{ matrix.rid }}/publish/${{ matrix.binary }}"
           test -x "$ARB"
-          TMP="$(mktemp -d)"
+          TMP="$(mktemp -d "${TMPDIR:-/tmp}/arb-smoke.XXXXXX")"
+          # Physical path, so getcwd() inside arb matches the recorded forest root
+          # (on macOS, TMPDIR sits behind the /var -> /private/var symlink).
+          TMP="$(cd "$TMP" && pwd -P)"
           export HOME="$TMP/home"
           export ARBORIST_HOME="$TMP/config"
           mkdir -p "$HOME" "$ARBORIST_HOME" "$TMP/src" "$TMP/remotes"
@@ -88,14 +91,31 @@ jobs:
           stale_days = 30
           EOF
 
-          "$ARB" forest add "$TMP/src/smoke" --json | grep -q '"provider"'
-          "$ARB" new t1 --repos smoke --json | grep -q '"ok":true'
-          "$ARB" path t1 | grep -q "forest/t1"
-          "$ARB" status --offline --json | grep -q '"schemaVersion":1'
-          test "x$("$ARB" prompt)" = "x" # outside a grove prints nothing
-          (cd "$TMP/forest/t1/smoke" && "$ARB" prompt | grep -q '^t1')
-          "$ARB" prune --json | grep -q '"dryRun":true'
-          "$ARB" doctor --json | grep -q '"schemaVersion":1'
+          # Prints the command output on failure so smoke failures are diagnosable.
+          expect() {
+            local want="$1"
+            shift
+            local out
+            out="$("$@")" || { echo "command failed: $*" >&2; exit 1; }
+            if [[ "$out" != *"$want"* ]]; then
+              echo "expected '$want' in output of: $*" >&2
+              echo "$out" >&2
+              exit 1
+            fi
+          }
+
+          expect '"provider"' "$ARB" forest add "$TMP/src/smoke" --json
+          expect '"ok":true' "$ARB" new t1 --repos smoke --json
+          expect "forest/t1" "$ARB" path t1
+          expect '"schemaVersion":1' "$ARB" status --offline --json
+
+          prompt_out="$("$ARB" prompt)"
+          [[ -z "$prompt_out" ]] || { echo "prompt outside a grove printed: $prompt_out" >&2; exit 1; }
+          prompt_out="$(cd "$TMP/forest/t1/smoke" && "$ARB" prompt)"
+          [[ "$prompt_out" == t1* ]] || { echo "expected prompt to start with t1 inside the grove, got: $prompt_out" >&2; exit 1; }
+
+          expect '"dryRun":true' "$ARB" prune --json
+          expect '"schemaVersion":1' "$ARB" doctor --json
           rm -rf "$TMP"
 
       - name: Smoke test (Windows)
@@ -103,34 +123,69 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $arb = "$env:PWD/src/Arborist.CLI/bin/Release/net11.0/${{ matrix.rid }}/publish/${{ matrix.binary }}"
+          $arb = Join-Path $env:GITHUB_WORKSPACE "src/Arborist.CLI/bin/Release/net11.0/${{ matrix.rid }}/publish/${{ matrix.binary }}"
           if (-not (Test-Path $arb)) { throw "missing binary: $arb" }
-          $tmp = New-Item -ItemType Directory -Force (Join-Path $env:TEMP ("arb-smoke-" + [guid]::NewGuid()))
-          $env:HOME = "$tmp/home"
-          $env:ARBORIST_HOME = "$tmp/config"
-          New-Item -ItemType Directory -Force "$env:HOME", "$env:ARBORIST_HOME", "$tmp/src", "$tmp/remotes" | Out-Null
+          $tmp = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP ("arb-smoke-" + [guid]::NewGuid().ToString('N')))
+          $repo = Join-Path $tmp 'src/smoke'
+          $bare = Join-Path $tmp 'remotes/smoke.git'
+          $env:HOME = Join-Path $tmp 'home'
+          $env:ARBORIST_HOME = Join-Path $tmp 'config'
+          New-Item -ItemType Directory -Force $env:HOME, $env:ARBORIST_HOME, (Split-Path $repo), (Split-Path $bare) | Out-Null
           git config --global user.name test
           git config --global user.email test@example.com
           git config --global init.defaultBranch main
-          git init -q --bare "$tmp/remotes/smoke.git"
-          git clone -q "$tmp/remotes/smoke.git" "$tmp/src/smoke"
-          Set-Content "$tmp/src/smoke/README.md" hi
-          git -C "$tmp/src/smoke" add README.md
-          git -C "$tmp/src/smoke" commit -qm init
-          git -C "$tmp/src/smoke" push -q -u origin main
-          git -C "$tmp/src/smoke" remote set-head origin -a
-          Set-Content "$env:ARBORIST_HOME/config.toml" "schema_version = 1`n[forest]`nroot = `"$tmp/forest`"`n[groves]`nfolder_slug = false`nbranch_pattern = `"{key}`"`nstale_days = 30`n"
-          (& $arb forest add "$tmp/src/smoke" --json) -match 'provider' | Out-Null
-          (& $arb new t1 --repos smoke --json) -match 'ok' | Out-Null
-          ((& $arb path t1)) -match 'forest/t1' | Out-Null
-          (& $arb status --offline --json) -match 'schemaVersion' | Out-Null
-          (& $arb prune --json) -match 'dryRun' | Out-Null
-          (& $arb doctor --json) -match 'schemaVersion' | Out-Null
+
+          git init -q --bare $bare
+          git clone -q $bare $repo
+          Set-Content (Join-Path $repo 'README.md') hi
+          git -C $repo add README.md
+          git -C $repo commit -qm init
+          git -C $repo push -q -u origin main
+          git -C $repo remote set-head origin -a
+
+          # TOML basic strings treat a backslash as an escape, so the forest root
+          # is written with forward slashes.
+          $forestRoot = (Join-Path $tmp 'forest') -replace '\\', '/'
+          Set-Content (Join-Path $env:ARBORIST_HOME 'config.toml') @"
+          schema_version = 1
+          [forest]
+          root = "$forestRoot"
+          [groves]
+          folder_slug = false
+          branch_pattern = "{key}"
+          stale_days = 30
+          "@
+
+          function Assert-Contains([string]$Output, [string]$Pattern, [string]$What) {
+            if (-not ($Output -match $Pattern)) {
+              throw "smoke check failed (${What}):`n$Output"
+            }
+          }
+
+          $out = (& $arb forest add $repo --json) -join "`n"
+          Assert-Contains $out '"provider"' 'forest add'
+          $out = (& $arb new t1 --repos smoke --json) -join "`n"
+          Assert-Contains $out '"ok":true' 'new t1'
+          $out = ((& $arb path t1) -replace '\\', '/') -join "`n"
+          Assert-Contains $out 'forest/t1' 'path t1'
+          $out = (& $arb status --offline --json) -join "`n"
+          Assert-Contains $out '"schemaVersion":1' 'status'
+
+          $out = (& $arb prompt) -join "`n"
+          if ($out -ne '') { throw "prompt outside a grove printed: $out" }
+          Push-Location (Join-Path $tmp 'forest/t1/smoke')
+          try { $out = (& $arb prompt) -join "`n" } finally { Pop-Location }
+          Assert-Contains $out '^t1' 'prompt inside grove'
+
+          $out = (& $arb prune --json) -join "`n"
+          Assert-Contains $out '"dryRun":true' 'prune dry run'
+          $out = (& $arb doctor --json) -join "`n"
+          Assert-Contains $out '"schemaVersion":1' 'doctor'
           Remove-Item -Recurse -Force $tmp
 
       - name: Upload binary
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: arb-${{ matrix.rid }}
           path: |

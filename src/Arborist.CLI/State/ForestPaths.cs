@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Arborist.CLI.Config;
 using Arborist.CLI.Errors;
@@ -292,24 +293,61 @@ internal static class ForestPaths
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;
 
+        GroveResolution? direct = MatchByPath(fullPath, document, config, comparison, physical: false);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        // AC-N12: a symlinked forest root or cwd (for example macOS TMPDIR under /var, whose
+        // physical path starts with /private/var) must still resolve, so retry both sides
+        // against their physical paths.
+        string? physicalInput = TryRealPath(fullPath);
+        if (physicalInput is null)
+        {
+            return null;
+        }
+
+        physicalInput = Path.TrimEndingDirectorySeparator(physicalInput);
+        return MatchByPath(physicalInput, document, config, comparison, physical: true);
+    }
+
+    private static GroveResolution? MatchByPath(
+        string path,
+        ForestDocument document,
+        ArboristConfig config,
+        StringComparison comparison,
+        bool physical)
+    {
         foreach (GroveEntry grove in document.Groves)
         {
             string grovePath = GrovePath(document, config, grove);
-            if (string.Equals(fullPath, grovePath, comparison))
+            if (physical)
+            {
+                string? resolved = TryRealPath(grovePath);
+                if (resolved is null)
+                {
+                    continue;
+                }
+
+                grovePath = Path.TrimEndingDirectorySeparator(resolved);
+            }
+
+            if (string.Equals(path, grovePath, comparison))
             {
                 return new GroveResolution(grove);
             }
 
-            if (!IsUnder(fullPath, grovePath, comparison))
+            if (!IsUnder(path, grovePath, comparison))
             {
                 continue;
             }
 
-            string relative = Path.GetRelativePath(grovePath, fullPath);
+            string relative = Path.GetRelativePath(grovePath, path);
             string firstSegment = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
             if (grove.Repos.Any(r => string.Equals(r, firstSegment, comparison)))
             {
-                return new GroveResolution(grove, firstSegment, fullPath);
+                return new GroveResolution(grove, firstSegment, path);
             }
 
             return new GroveResolution(grove);
@@ -317,6 +355,52 @@ internal static class ForestPaths
 
         return null;
     }
+
+    /// <summary>Resolves symlinks in an existing path (POSIX realpath); null when unavailable.</summary>
+    private static string? TryRealPath(string path)
+    {
+        if (OperatingSystem.IsWindows() || (!File.Exists(path) && !Directory.Exists(path)))
+        {
+            return null;
+        }
+
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(path);
+        IntPtr input = Marshal.AllocHGlobal(bytes.Length + 1);
+        try
+        {
+            Marshal.Copy(bytes, 0, input, bytes.Length);
+            Marshal.WriteByte(input + bytes.Length, 0);
+
+            IntPtr result = realpath(input, IntPtr.Zero);
+            if (result == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                return Marshal.PtrToStringUTF8(result);
+            }
+            finally
+            {
+                free(result);
+            }
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or MarshalDirectiveException)
+        {
+            return null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(input);
+        }
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern IntPtr realpath(IntPtr path, IntPtr resolved);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern void free(IntPtr pointer);
 
     public static bool IsUnder(string path, string parent, StringComparison comparison)
         => path.StartsWith(parent + Path.DirectorySeparatorChar, comparison)

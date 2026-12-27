@@ -111,6 +111,15 @@ set -e
 assert_eq "$code" "7" "AC-N8 digit run must match in full"
 pass "AC-N1/N7/N8/N11/N12: path output, normalized keys, digit safety, cwd-independent resolution"
 
+# AC-N12: resolution also works when the forest root is recorded through a symlink
+# (macOS TMPDIR: /var/folders vs the physical /private/var/folders).
+ln -s "$FOREST" "$TMP/forest-link"
+sed -i "s|root = \"$FOREST\"|root = \"$TMP/forest-link\"|" "$ARBORIST_HOME/config.toml"
+assert_eq "$(cd "$FOREST/t90/repo-a" && "$ARB" prompt)" "t90" "AC-N12 prompt from the physical path"
+assert_eq "$(cd "$TMP/forest-link/t90/repo-a" && "$ARB" prompt)" "t90" "AC-N12 prompt through the symlink"
+sed -i "s|root = \"$TMP/forest-link\"|root = \"$FOREST\"|" "$ARBORIST_HOME/config.toml"
+pass "AC-N12: grove resolution works through a symlinked forest root"
+
 # AC-N3: go -
 "$ARB" new t91 --repos repo-a --json >/dev/null
 assert_eq "$("$ARB" go t90)" "$FOREST/t90" "AC-N3 go t90"
