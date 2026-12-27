@@ -118,11 +118,14 @@ internal static class ForestPaths
     public static string TreePath(ForestDocument document, ArboristConfig config, GroveEntry grove, string repoName)
         => Path.Combine(GrovePath(document, config, grove), repoName);
 
+    /// <summary>AC-N10: the branch from branch_pattern; {slug} uses the folder-safe form
+    /// (spaces become dashes) because git forbids spaces in ref names.</summary>
     public static string BranchName(ArboristConfig config, GroveEntry grove)
     {
         string pattern = string.IsNullOrWhiteSpace(config.Groves.BranchPattern) ? "{key}" : config.Groves.BranchPattern;
+        string slugPart = grove.Slug is null ? string.Empty : SlugToFolderPart(grove.Slug);
         return pattern.Replace("{key}", grove.Name, StringComparison.Ordinal)
-            .Replace("{slug}", grove.Slug ?? string.Empty, StringComparison.Ordinal);
+            .Replace("{slug}", slugPart, StringComparison.Ordinal);
     }
 
     public static GroveResolution Resolve(

@@ -4,6 +4,7 @@
 #   - Backspace edits the query; Enter picks the highlighted row
 #   - Enter with no matches is a no-op; Esc cancels
 #   - per-grove dirty badges fill in from background git reads without blocking the picker
+#   - an ambiguous prefix opens the picker pre-filtered (AC-N4); slugs show in rows (AC-N10)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -135,5 +136,27 @@ set -e
 assert_contains "$(cat "$TMP/out")" "0 match(es)" "no-match state is shown"
 assert_contains "$(cat "$TMP/out")" "cancelled" "cancel message"
 pass "Enter with no matches does nothing and Esc cancels"
+
+# AC-N4: an ambiguous prefix on a TTY opens the picker pre-filtered instead of failing.
+"$ARB" new fix-alpha --repos repo-a --json >/dev/null
+"$ARB" new fix-beta --repos repo-a --json >/dev/null
+set +e
+run_pty '\r' "$ARB" go fix
+code=$?
+set -e
+[[ $code -eq 0 ]] || fail "ambiguous prefix picker exit code $code"
+assert_contains "$(cat "$TMP/out")" "filter: fix" "picker pre-filtered with the ambiguous prefix"
+assert_contains "$(cat "$TMP/out")" "$FOREST/fix-alpha" "Enter picked the first candidate"
+pass "an ambiguous prefix opens the picker pre-filtered and Enter resolves it (AC-N4)"
+
+# AC-N10: the slug appears in the picker rows next to the key.
+"$ARB" new slugged "Pretty Title" --repos repo-a --json >/dev/null
+set +e
+run_pty '\r' "$ARB" go
+code=$?
+set -e
+[[ $code -eq 0 ]] || fail "slug picker exit code $code"
+assert_contains "$(cat "$TMP/out")" "Pretty Title" "slug shown in the picker"
+pass "the grove picker shows each grove's slug (AC-N10)"
 
 echo "ALL PICKER CHECKS PASSED ($PASS)"

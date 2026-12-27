@@ -96,6 +96,24 @@ set -e
 assert_eq "$code" "3" "AC-N9 exit code"
 pass "AC-G4/AC-N9: duplicate and normalized-duplicate grove keys exit 3"
 
+# AC-N6: a key is letters, digits, '.', '_', '-'; anything else is refused before anything is created
+set +e
+"$ARB" new "bad key" --repos repo-a --json >"$TMP/key-space.json" 2>/dev/null
+code=$?
+set -e
+assert_eq "$code" "2" "AC-N6 space in key exit"
+assert_eq "$(jq -r '.error.code' "$TMP/key-space.json")" "bad-usage" "AC-N6 space in key error code"
+assert_contains "$(jq -r '.error.message' "$TMP/key-space.json")" "letters, digits" "AC-N6 charset message"
+set +e
+"$ARB" new "x/y" --repos repo-a --json >"$TMP/key-slash.json" 2>/dev/null
+code=$?
+set -e
+assert_eq "$code" "2" "AC-N6 slash in key exit"
+[[ ! -e "$FOREST/bad key" && ! -e "$FOREST/x" ]] || fail "AC-N6 invalid key created a folder"
+"$ARB" new feat.fix_retry-2 --repos repo-a --json >/dev/null
+[[ -d "$FOREST/feat.fix_retry-2/repo-a" ]] || fail "AC-N6 full-charset key refused"
+pass "AC-N6: invalid keys exit 2 with the charset message; '.', '_', '-' all work"
+
 # AC-N1/N7/N8/N11/N12
 p="$("$ARB" path T-90 2>"$TMP/path.err")"
 assert_eq "$p" "$FOREST/t90" "AC-N7 normalized resolution"
@@ -127,6 +145,19 @@ assert_eq "$("$ARB" go t91)" "$FOREST/t91" "AC-N3 go t91"
 assert_eq "$("$ARB" go -)" "$FOREST/t90" "AC-N3 go - returns previous"
 assert_eq "$("$ARB" go -)" "$FOREST/t91" "AC-N3 go - toggles back"
 pass "AC-N3: arb go - toggles between groves"
+
+# AC-N4: a unique prefix resolves without a picker; a tie fails with exit 2 off a TTY
+"$ARB" new fix-alpha --repos repo-a --json >/dev/null
+"$ARB" new fix-beta --repos repo-a --json >/dev/null
+assert_eq "$("$ARB" path fix-a)" "$FOREST/fix-alpha" "AC-N4 unique prefix resolves"
+set +e
+"$ARB" path fix --json >"$TMP/amb.json" 2>/dev/null
+code=$?
+set -e
+assert_eq "$code" "2" "AC-N4 ambiguous exit code"
+assert_eq "$(jq -r '.error.code' "$TMP/amb.json")" "ambiguous-match" "AC-N4 error code"
+assert_contains "$(jq -r '.error.message' "$TMP/amb.json")" "fix-alpha, fix-beta" "AC-N4 message names the candidates"
+pass "AC-N4: unique prefix resolves; ambiguous prefix exits 2 naming the candidates"
 
 # AC-N5: shell init scripts for all shells with completion
 for shell in bash zsh fish pwsh; do
@@ -285,6 +316,25 @@ assert_eq "$(jq -r '[.skipped[] | select(.grove=="prunable" and .repo=="repo-a")
 [[ -d "$FOREST/prunable/repo-a" ]] || fail "AC-P6 unsafe tree removed without --force-local-commits"
 pass "AC-P6: merged PR with local commits listed unsafe and skipped"
 
+# AC-P4: --keep-branch removes worktrees and keeps the local branches, so undo can restore
+"$ARB" new keeper --repos repo-a,repo-b --json >/dev/null
+for r in repo-a repo-b; do
+  echo "keep" >> "$FOREST/keeper/$r/README.md"
+  git -C "$FOREST/keeper/$r" add README.md
+  git -C "$FOREST/keeper/$r" commit -qm "keeper $r"
+  git -C "$TMP/src/$r" merge -q --no-ff keeper -m "merge keeper"
+  git -C "$TMP/src/$r" push -q origin main
+done
+"$ARB" prune --apply --keep-branch --yes --json >"$TMP/keep.json"
+assert_contains "$(jq -r '.removed[]' "$TMP/keep.json")" "keeper/repo-a" "AC-P4 worktree removed"
+[[ ! -d "$FOREST/keeper" ]] || fail "AC-P4 grove folder should be removed"
+git -C "$TMP/src/repo-a" show-ref --verify --quiet refs/heads/keeper || fail "AC-P4 branch must stay in repo-a"
+git -C "$TMP/src/repo-b" show-ref --verify --quiet refs/heads/keeper || fail "AC-P4 branch must stay in repo-b"
+"$ARB" undo --json >"$TMP/keep-undo.json"
+[[ -d "$FOREST/keeper/repo-a" && -d "$FOREST/keeper/repo-b" ]] || fail "AC-P5 undo after keep-branch"
+assert_eq "$(git -C "$FOREST/keeper/repo-a" branch --show-current)" "keeper" "AC-P5 undo restored the kept branch"
+pass "AC-P4: --keep-branch keeps local branches, so arb undo restores the trees"
+
 # AC-D1: sync fetches and fast-forwards
 "$ARB" new sg1 --repos repo-a --json >/dev/null
 git -C "$TMP/src/repo-a" pull -q --ff-only
@@ -378,6 +428,21 @@ new_ws="$FOREST/n13-New-Title/n13-New-Title.code-workspace"
 assert_contains "$(cat "$new_ws")" "$FOREST/n13-New-Title/repo-a" "AC-N13 workspace paths updated"
 pass "AC-N13: retitle renamed folder and regenerated workspace paths"
 sed -i 's/folder_slug = true/folder_slug = false/' "$ARBORIST_HOME/config.toml"
+
+# AC-N10: folder_slug on at creation time: folders <key>-<slug>, {slug} fills the branch
+# pattern, the slug shows in --json, and the key alone still resolves. A spaced slug
+# normalizes to dashes in the branch too: git forbids spaces in ref names.
+sed -i 's/folder_slug = false/folder_slug = true/; s/branch_pattern = "{key}"/branch_pattern = "{key}-{slug}"/' "$ARBORIST_HOME/config.toml"
+"$ARB" new n10 "Retry Backoff" --repos repo-a --json >/dev/null
+[[ -d "$FOREST/n10-Retry-Backoff/repo-a" ]] || fail "AC-N10 folder named <key>-<slug>"
+assert_eq "$(git -C "$FOREST/n10-Retry-Backoff/repo-a" branch --show-current)" "n10-Retry-Backoff" "AC-N10 {slug} branch pattern, spaces dashed"
+out="$("$ARB" status n10 --json --offline)"
+assert_eq "$(echo "$out" | jq -r '.groves[0].slug')" "Retry Backoff" "AC-N10 raw slug in --json"
+assert_eq "$(echo "$out" | jq -r '.groves[0].trees[0].branch')" "n10-Retry-Backoff" "AC-N10 normalized branch in --json"
+assert_eq "$(cd "$FOREST/n10-Retry-Backoff/repo-a" && "$ARB" prompt)" "n10" "AC-N10 prompt shows the key"
+assert_eq "$("$ARB" path n10)" "$FOREST/n10-Retry-Backoff" "AC-N10 key resolves to the slug folder"
+sed -i 's/folder_slug = true/folder_slug = false/; s/branch_pattern = "{key}-{slug}"/branch_pattern = "{key}"/' "$ARBORIST_HOME/config.toml"
+pass "AC-N10: folder_slug names folders <key>-<slug>, {slug} fills the branch pattern, key resolution unchanged"
 
 # AC-Q4: rebuild after losing forest.json
 cp "$ARBORIST_HOME/forest.json" "$TMP/forest.json.bak"
