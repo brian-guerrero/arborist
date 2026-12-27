@@ -132,6 +132,15 @@ internal static class GroveCommands
             new Extensions.ExtensionContext { Document = document, Config = config, Grove = grove },
             warnings);
 
+        // AC-H7: a new grove gets its herdr workspace right away — auto mode only acts
+        // while a server answers, so arb never depends on herdr (AC-H8).
+        Herdr.HerdrCli.OnGroveCreated(
+            grove.Name,
+            grovePath,
+            created.Select(c => c.TreePath).ToList(),
+            config,
+            warnings);
+
         WriteSimple(options, $"Created grove {key} at {grovePath} on branch {branch} with {repos.Count} tree(s).", warnings);
         return 0;
     }

@@ -204,6 +204,24 @@ internal static class AgentsCommands
             }
         }
 
+        // AC-H8: a present-but-unconfigured herdr says so in doctor instead of failing silently.
+        if (Open.OpenCommands.CommandExists("herdr"))
+        {
+            if (!Herdr.HerdrCli.Wanted(config))
+            {
+                warnings.Add("herdr integration is disabled ([herdr] enabled = \"never\").");
+            }
+            else if (!Herdr.HerdrCli.PluginInstalled())
+            {
+                warnings.Add("The arborist herdr plugin is not linked; panes and actions are unavailable. Run: herdr plugin link <arborist-checkout>/integrations/herdr");
+            }
+
+            if (!Herdr.HerdrCli.ServerRunning())
+            {
+                warnings.Add("No herdr server is running; arb will skip herdr workspaces until herdr is started.");
+            }
+        }
+
         string message = $"arb {Version}, {gitVersion}. Config directory: {home}.";
         if (options.Json)
         {

@@ -8,6 +8,9 @@ WORK="$(mktemp -d /tmp/opencode/arb-ac-f1.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
 export ARBORIST_HOME="$WORK/config"
+# Keep arb's optional herdr integration inert in these suites (AC-H8): the named
+# session never has a server, so auto mode silently skips every herdr call.
+export HERDR_SESSION="${HERDR_SESSION:-arb-ac-off}"
 export HOME="$WORK/home"
 export XDG_CONFIG_HOME="$WORK/xdg"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME"

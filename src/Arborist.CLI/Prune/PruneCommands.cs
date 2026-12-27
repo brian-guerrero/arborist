@@ -502,6 +502,9 @@ internal static class PruneCommands
             {
                 CleanupGroveFolder(grove, warnings);
                 RunGroveEvent(document, config, grove, Extensions.ExtensionEvents.GrovePruned, warnings);
+
+                // AC-H7: a pruned grove's herdr workspace closes; best-effort, never blocks the prune.
+                Herdr.HerdrCli.CloseGroveWorkspace(config, grove.Name, warnings);
             }
             else
             {
@@ -547,6 +550,9 @@ internal static class PruneCommands
             {
                 CleanupGroveFolder(grove, warnings);
                 RunGroveEvent(document, config, grove, Extensions.ExtensionEvents.GrovePruned, warnings);
+
+                // AC-H7: a pruned grove's herdr workspace closes; best-effort, never blocks the prune.
+                Herdr.HerdrCli.CloseGroveWorkspace(config, grove.Name, warnings);
             }
         }
     }

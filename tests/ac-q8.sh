@@ -14,6 +14,9 @@ TMP="$(mktemp -d /tmp/opencode/arb-q8.XXXXXX)"
 trap '[[ -n "${KEEP_OUT:-}" ]] || rm -rf "$TMP"' EXIT
 export HOME="$TMP/home"
 export ARBORIST_HOME="$TMP/config"
+# Keep arb's optional herdr integration inert in these suites (AC-H8): the named
+# session never has a server, so auto mode silently skips every herdr call.
+export HERDR_SESSION="${HERDR_SESSION:-arb-ac-off}"
 export FOREST="$TMP/forest"
 mkdir -p "$HOME" "$ARBORIST_HOME" "$TMP/src" "$TMP/remotes" "$TMP/in"
 cat > "$ARBORIST_HOME/config.toml" <<EOF

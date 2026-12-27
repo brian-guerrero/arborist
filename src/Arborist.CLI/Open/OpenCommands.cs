@@ -111,9 +111,20 @@ internal static class OpenCommands
             warnings.Add($"Generated workspace file at {workspacePath}.");
         }
 
-        if (herdr && config.Herdr.Enabled != "never" && CommandExists("herdr"))
+        // AC-O3/AC-H5: --herdr focuses the grove's workspace or creates it (one pane per tree
+        // plus the status pane). The IDE only launches when herdr could not do it (AC-H8).
+        // A dry run generates files only and never talks to herdr.
+        bool openedHerdr = false;
+        if (herdr && !dryRun && config.Herdr.Enabled != "never" && CommandExists("herdr"))
         {
-            Herdr.CreateWorkspace(grove.Name, treePaths, warnings);
+            if (Herdr.HerdrCli.ServerRunning())
+            {
+                openedHerdr = Herdr.HerdrCli.OpenGroveWorkspace(grove.Name, grovePath, treePaths, config, warnings);
+            }
+            else
+            {
+                warnings.Add("No herdr server is running; opened the configured IDE instead. Start herdr first.");
+            }
         }
         else if (herdr)
         {
@@ -122,7 +133,10 @@ internal static class OpenCommands
 
         if (!dryRun)
         {
-            LaunchIde(ide, config, grovePath, workspacePath, warnings);
+            if (!openedHerdr)
+            {
+                LaunchIde(ide, config, grovePath, workspacePath, warnings);
+            }
 
             // AC-X3: grove.opened runs after arb open launches the IDE.
             Extensions.ExtensionRunner.RunEvent(
@@ -193,47 +207,5 @@ internal static class OpenCommands
         }
 
         return false;
-    }
-}
-
-internal static class Herdr
-{
-    public static void CreateWorkspace(string key, List<string> treePaths, List<string> warnings)
-    {
-        ProcessStartInfo startInfo = new("herdr")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        startInfo.ArgumentList.Add("workspace");
-        startInfo.ArgumentList.Add("create");
-        startInfo.ArgumentList.Add(key);
-        foreach (string tree in treePaths)
-        {
-            startInfo.ArgumentList.Add("--pane");
-            startInfo.ArgumentList.Add(tree);
-        }
-
-        try
-        {
-            using Process process = Process.Start(startInfo)
-                ?? throw new InvalidOperationException("herdr could not be started");
-            string error = process.StandardError.ReadToEnd();
-            process.WaitForExit(5000);
-            if (process.ExitCode == 0)
-            {
-                warnings.Add($"Created herdr workspace '{key}' with {treePaths.Count} tree pane(s).");
-            }
-            else
-            {
-                warnings.Add($"herdr workspace creation failed: {error.Trim()}");
-            }
-        }
-        catch (Exception e)
-        {
-            warnings.Add($"herdr workspace creation failed: {e.Message}");
-        }
     }
 }

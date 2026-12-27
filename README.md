@@ -224,9 +224,23 @@ Everything here is detected at run time; a missing tool disables its feature and
 | Tool | What you get |
 | --- | --- |
 | [`gh`](https://cli.github.com/) | PR and CI state in `arb status`, read via `gh --json`; otherwise plain git |
-| [herdr](https://herdr.dev) | First-class: `arb open --herdr` creates a workspace with one pane per tree plus a live status pane (see the spec's herdr section) |
+| [herdr](https://herdr.dev) | First-class: `arb new`/`arb open --herdr` create (or focus) a workspace named for the grove key — one terminal pane per tree plus a live status pane — and `arb prune` closes it. The [`integrations/herdr`](integrations/herdr/README.md) plugin adds the status and picker panes, arb actions, `arborist://grove/<key>` links, and worktree registration. |
 | Any IDE | `arb open` writes a `.code-workspace` into the grove folder and launches it — never inside a repository, so it never pollutes `git status` |
 | An agent CLI | `--summarize-cmd "<command>"` pipes status to it; off by default |
+
+### herdr
+
+With herdr installed and a server running, groves get their workspace automatically
+(`[herdr] enabled = "auto"` in `config.toml`; `"never"` turns it all off). Link the
+plugin for the panes and actions:
+
+```bash
+herdr plugin link <arborist-checkout>/integrations/herdr   # or, from GitHub:
+herdr plugin install <owner>/arborist/integrations/herdr
+```
+
+The plugin needs `jq`. `arb doctor` reports the plugin, the server, and herdr itself;
+without any of them, every arb command works unchanged.
 
 ### Claude skill
 
@@ -242,7 +256,10 @@ Extensions are external programs in any language, declared in an `arborist-exten
 dotnet build src/Arborist.CLI/Arborist.CLI.csproj        # quick local build
 dotnet publish src/Arborist.CLI/Arborist.CLI.csproj -c Release -r linux-x64 \
   --self-contained true /p:PublishAot=true                # what CI ships
+./update.sh                                               # install the publish output over the arb on PATH
 ```
+
+`update.sh` is the local counterpart to `install.sh`: it copies the published Native AOT binary to `~/.local/bin` (or `$XDG_BIN_HOME`, overridable with `--bin`) — instant, and atomic. `--build` also runs `dotnet publish` first.
 
 - .NET 11, SDK pinned by `global.json`; packages managed centrally in `Directory.Packages.props`.
 - Native AOT with trim/AOT analyzers on — a warning fails the build; the only third-party dependencies are `Tomlyn` (source-generated) and `XenoAtom.Terminal.UI`.
