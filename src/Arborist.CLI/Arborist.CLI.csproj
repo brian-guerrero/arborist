@@ -2,15 +2,25 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AssemblyName>arb</AssemblyName>
+    <RootNamespace>Arborist.CLI</RootNamespace>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2027;IL3050</WarningsAsErrors>
+    <TomlSerializerIsReflectionEnabledByDefault>false</TomlSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="XenoAtom.Terminal.UI" />
+    <PackageReference Include="Tomlyn" />
   </ItemGroup>
 
 </Project>

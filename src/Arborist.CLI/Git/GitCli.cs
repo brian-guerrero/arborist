@@ -1,0 +1,469 @@
+using System.Diagnostics;
+using Arborist.CLI.Errors;
+
+namespace Arborist.CLI.Git;
+
+internal sealed record GitResult(int ExitCode, string StdOut, string StdErr);
+
+internal sealed record TreeInfo(string Branch, int Ahead, int Behind, int DirtyFiles, bool HasUpstream);
+
+internal static class GitCli
+{
+    private const int LocalTimeoutMs = 2000;
+    private const int RemoteTimeoutMs = 5000;
+
+    public static GitResult Run(string workingDirectory, params string[] arguments)
+        => Run(LocalTimeoutMs, workingDirectory, arguments);
+
+    public static GitResult Run(int timeoutMs, string? workingDirectory, params string[] arguments)
+    {
+        ProcessStartInfo startInfo = new("git")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        foreach (string argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        if (workingDirectory is not null)
+        {
+            startInfo.WorkingDirectory = workingDirectory;
+        }
+
+        startInfo.Environment["LC_ALL"] = "C";
+        startInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        startInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+        startInfo.Environment["GIT_EDITOR"] = "true";
+        startInfo.Environment["GIT_SEQUENCE_EDITOR"] = "true";
+
+        using Process process = Process.Start(startInfo)
+            ?? throw new ArbException("git-failed", "Could not start git.", "Install git 2.30 or newer and make sure it is on PATH.", 5);
+
+        Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderr = process.StandardError.ReadToEndAsync();
+
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException)
+            {
+                // The process exited between the timeout check and Kill.
+            }
+
+            throw new ArbException(
+                "git-failed",
+                $"git {string.Join(' ', arguments)} timed out after {timeoutMs} ms.",
+                "Check the repository or network connection, then try again.",
+                5);
+        }
+
+        return new GitResult(process.ExitCode, stdout.Result.Trim(), stderr.Result.Trim());
+    }
+
+    public static string ResolveLocalRepoRoot(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            throw new ArbException(
+                "repo-missing",
+                $"'{path}' does not exist or is not a directory.",
+                "Pass the path to an existing git clone, or a git URL.",
+                7);
+        }
+
+        GitResult result = Run(path, "rev-parse", "--show-toplevel");
+        if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.StdOut))
+        {
+            throw new ArbException(
+                "repo-missing",
+                $"'{path}' is not a git repository.",
+                "Pass the path to an existing git clone, or a git URL.",
+                7);
+        }
+
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(result.StdOut));
+    }
+
+    /// <summary>Detects the default branch from local git refs only; never touches the network.</summary>
+    public static string DetectLocalDefaultBranch(string repoRoot)
+    {
+        GitResult originHead = Run(repoRoot, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD");
+        if (originHead.ExitCode == 0 && TryNormalizeRemoteHead(originHead.StdOut, out string? originBranch))
+        {
+            return originBranch;
+        }
+
+        GitResult remoteHeads = Run(repoRoot, "for-each-ref", "--format=%(refname:short)", "refs/remotes/*/HEAD");
+        if (remoteHeads.ExitCode == 0)
+        {
+            foreach (string line in remoteHeads.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (TryNormalizeRemoteHead(line, out string? branch))
+                {
+                    return branch;
+                }
+            }
+        }
+
+        GitResult current = Run(repoRoot, "symbolic-ref", "--quiet", "--short", "HEAD");
+        if (current.ExitCode == 0 && IsValidBranchName(current.StdOut))
+        {
+            return current.StdOut;
+        }
+
+        GitResult initDefault = Run(repoRoot, "config", "--get", "init.defaultBranch");
+        if (initDefault.ExitCode == 0 && IsValidBranchName(initDefault.StdOut))
+        {
+            GitResult exists = Run(repoRoot, "show-ref", "--verify", "--quiet", $"refs/heads/{initDefault.StdOut}");
+            if (exists.ExitCode == 0)
+            {
+                return initDefault.StdOut;
+            }
+        }
+
+        GitResult localBranches = Run(repoRoot, "for-each-ref", "--format=%(refname:short)", "refs/heads");
+        if (localBranches.ExitCode == 0)
+        {
+            foreach (string line in localBranches.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (IsValidBranchName(line))
+                {
+                    return line;
+                }
+            }
+        }
+
+        throw new ArbException(
+            "git-failed",
+            $"Could not determine the default branch for '{repoRoot}'.",
+            "Create a commit on a branch or set the remote HEAD, then run arb forest add again.",
+            5);
+    }
+
+    public static string DetectRemoteDefaultBranch(string url)
+    {
+        GitResult result = Run(RemoteTimeoutMs, null, "ls-remote", "--symref", url, "HEAD");
+        if (result.ExitCode == 0)
+        {
+            foreach (string line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (line.StartsWith("ref: refs/heads/", StringComparison.Ordinal) && line.EndsWith("\tHEAD", StringComparison.Ordinal))
+                {
+                    string branch = line["ref: refs/heads/".Length..^"\tHEAD".Length];
+                    if (IsValidBranchName(branch))
+                    {
+                        return branch;
+                    }
+                }
+            }
+        }
+
+        throw new ArbException(
+            "git-failed",
+            $"Could not detect the default branch of '{url}'.",
+            "Verify the URL is reachable, or register a local clone instead.",
+            5);
+    }
+
+    public static string? GetRemoteUrl(string repoRoot)
+    {
+        GitResult remotes = Run(repoRoot, "remote");
+        if (remotes.ExitCode != 0)
+        {
+            return null;
+        }
+
+        string[] names = remotes.StdOut
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string? fallback = null;
+        foreach (string name in names)
+        {
+            GitResult url = Run(repoRoot, "remote", "get-url", name);
+            if (url.ExitCode != 0 || string.IsNullOrWhiteSpace(url.StdOut))
+            {
+                continue;
+            }
+
+            if (DetectProvider(url.StdOut) != "none")
+            {
+                return url.StdOut;
+            }
+
+            if (string.Equals(name, "origin", StringComparison.OrdinalIgnoreCase) || fallback is null)
+            {
+                fallback = url.StdOut;
+            }
+        }
+
+        return fallback;
+    }
+
+    public static string DetectProvider(string? remoteUrl)
+    {
+        if (string.IsNullOrWhiteSpace(remoteUrl))
+        {
+            return "none";
+        }
+
+        string? host = ExtractHost(remoteUrl);
+        if (host is null)
+        {
+            return "none";
+        }
+
+        if (host.Equals("github.com", StringComparison.OrdinalIgnoreCase) || host.Equals("ghe.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return "github";
+        }
+
+        if (host.Contains("gitlab", StringComparison.OrdinalIgnoreCase))
+        {
+            return "gitlab";
+        }
+
+        if (host.Equals("dev.azure.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("ssh.dev.azure.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("visualstudio.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".visualstudio.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return "azure";
+        }
+
+        return "none";
+    }
+
+    public static bool IsGitUrl(string input)
+    {
+        foreach (string scheme in new[] { "https://", "http://", "ssh://", "git://", "file://" })
+        {
+            if (input.StartsWith(scheme, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // SCP-like syntax: [user@]host:path
+        int colon = input.IndexOf(':');
+        int slash = input.IndexOf('/');
+        if (colon <= 0
+            || (slash >= 0 && colon > slash)
+            || input.Contains('\\')
+            || input.Contains('\n'))
+        {
+            return false;
+        }
+
+        string hostPart = input[..colon];
+        int at = hostPart.LastIndexOf('@');
+        if (at >= 0)
+        {
+            hostPart = hostPart[(at + 1)..];
+        }
+
+        return hostPart.Length > 0 && hostPart.Contains('.') && !hostPart.Contains(' ');
+    }
+
+    public static string ResolveStartPoint(string repoRoot, string defaultBranch)
+    {
+        GitResult remoteBranch = Run(repoRoot, "show-ref", "--verify", "--quiet", $"refs/remotes/origin/{defaultBranch}");
+        return remoteBranch.ExitCode == 0 ? $"origin/{defaultBranch}" : defaultBranch;
+    }
+
+    public static GitResult WorktreeAdd(string repoRoot, string worktreePath, string branch, string startPoint)
+        => Run(15000, repoRoot, "worktree", "add", "-b", branch, worktreePath, startPoint);
+
+    public static GitResult WorktreeRemove(string repoRoot, string worktreePath)
+        => Run(15000, repoRoot, "worktree", "remove", worktreePath);
+
+    public static GitResult DeleteBranch(string repoRoot, string branch)
+        => Run(5000, repoRoot, "branch", "-D", branch);
+
+    public static bool TreeHasChanges(string treePath)
+    {
+        GitResult result = Run(treePath, "status", "--porcelain", "--untracked-files=normal");
+        return result.ExitCode != 0 || result.StdOut.Length > 0;
+    }
+
+    public static GitResult Fetch(string treePath)
+        => Run(15000, treePath, "fetch", "--prune");
+
+    /// <summary>Reads branch, ahead/behind, and dirty file count with local git only.</summary>
+    public static TreeInfo? ReadTreeInfo(string treePath, string? baseBranch = null)
+    {
+        if (!Directory.Exists(treePath))
+        {
+            return null;
+        }
+
+        GitResult result = Run(treePath, "status", "--porcelain=v1", "--branch", "--untracked-files=normal");
+        if (result.ExitCode != 0)
+        {
+            return null;
+        }
+
+        string[] lines = result.StdOut.Split('\n');
+        string header = lines.Length > 0 ? lines[0] : string.Empty;
+        string branch = "HEAD (detached)";
+        int ahead = 0;
+        int behind = 0;
+        bool hasUpstream = false;
+
+        if (header.StartsWith("## ", StringComparison.Ordinal))
+        {
+            string rest = header[3..];
+            int sep = rest.IndexOf("...", StringComparison.Ordinal);
+            if (sep >= 0)
+            {
+                hasUpstream = true;
+                branch = rest[..sep];
+                int bracket = rest.IndexOf('[', sep);
+                if (bracket >= 0)
+                {
+                    string counts = rest[bracket..];
+                    foreach (string part in counts.Split(',', StringSplitOptions.TrimEntries))
+                    {
+                        string trimmed = part.TrimStart('[').TrimEnd(']');
+                        if (trimmed.StartsWith("ahead ", StringComparison.Ordinal)
+                            && int.TryParse(trimmed["ahead ".Length..], out int a))
+                        {
+                            ahead = a;
+                        }
+                        else if (trimmed.StartsWith("behind ", StringComparison.Ordinal)
+                            && int.TryParse(trimmed["behind ".Length..], out int b))
+                        {
+                            behind = b;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                int space = rest.IndexOf(' ');
+                branch = space >= 0 ? rest[..space] : rest;
+                if (branch == "HEAD")
+                {
+                    branch = "HEAD (detached)";
+                }
+            }
+        }
+
+        int dirty = 0;
+        for (int i = 1; i < lines.Length; i++)
+        {
+            if (lines[i].Length > 0)
+            {
+                dirty++;
+            }
+        }
+
+        if (!hasUpstream && !string.IsNullOrWhiteSpace(baseBranch))
+        {
+            string baseRef = ResolveStartPoint(treePath, baseBranch);
+            GitResult counts = Run(treePath, "rev-list", "--left-right", "--count", $"{baseRef}...HEAD");
+            if (counts.ExitCode == 0)
+            {
+                string[] parts = counts.StdOut.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 2
+                    && int.TryParse(parts[0], out int left)
+                    && int.TryParse(parts[1], out int right))
+                {
+                    ahead = right;
+                    behind = left;
+                }
+            }
+        }
+
+        return new TreeInfo(branch, ahead, behind, dirty, hasUpstream);
+    }
+
+    public static bool IsAncestor(string repoRoot, string ancestor, string descendant)
+        => Run(repoRoot, "merge-base", "--is-ancestor", ancestor, descendant).ExitCode == 0;
+
+    public static DateTimeOffset? LastCommitTime(string treePath)
+    {
+        GitResult result = Run(treePath, "log", "-1", "--format=%ct");
+        return result.ExitCode == 0 && long.TryParse(result.StdOut, out long unix)
+            ? DateTimeOffset.FromUnixTimeSeconds(unix)
+            : null;
+    }
+
+    public static string NameFromUrl(string url)
+    {
+        string trimmed = url.TrimEnd('/', '\\');
+        if (trimmed.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^4];
+        }
+
+        int separator = Math.Max(trimmed.LastIndexOf('/'), trimmed.LastIndexOf(':'));
+        string name = separator >= 0 ? trimmed[(separator + 1)..] : trimmed;
+        if (string.IsNullOrWhiteSpace(name)
+            || name is "." or ".."
+            || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            throw new ArbException(
+                "bad-usage",
+                $"Could not derive a repository name from '{url}'.",
+                "Pass --name <name> to choose one explicitly.",
+                2);
+        }
+
+        return name;
+    }
+
+    private static string? ExtractHost(string remoteUrl)
+    {
+        if (Uri.TryCreate(remoteUrl, UriKind.Absolute, out Uri? uri) && !string.IsNullOrEmpty(uri.Host))
+        {
+            return uri.Host;
+        }
+
+        int colon = remoteUrl.IndexOf(':');
+        if (colon <= 0)
+        {
+            return null;
+        }
+
+        string hostPart = remoteUrl[..colon];
+        int at = hostPart.LastIndexOf('@');
+        if (at >= 0)
+        {
+            hostPart = hostPart[(at + 1)..];
+        }
+
+        return hostPart.Contains('/') || hostPart.Contains(' ') ? null : hostPart;
+    }
+
+    private static bool TryNormalizeRemoteHead(string value, out string branch)
+    {
+        branch = string.Empty;
+        if (!IsValidBranchName(value))
+        {
+            return false;
+        }
+
+        int slash = value.IndexOf('/');
+        if (slash < 0 || slash == value.Length - 1)
+        {
+            return false;
+        }
+
+        branch = value[(slash + 1)..];
+        return IsValidBranchName(branch);
+    }
+
+    private static bool IsValidBranchName(string value)
+        => !string.IsNullOrWhiteSpace(value)
+            && !value.Contains(' ')
+            && !value.Contains('\t')
+            && !value.Contains('\n')
+            && value != "HEAD";
+}

@@ -1,0 +1,155 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  build:
+    name: build-and-smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+            binary: arb
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            binary: arb
+          - os: macos-latest
+            rid: osx-arm64
+            binary: arb
+          - os: macos-13
+            rid: osx-x64
+            binary: arb
+          - os: windows-latest
+            rid: win-x64
+            binary: arb.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish Native AOT
+        run: >
+          dotnet publish src/Arborist.CLI/Arborist.CLI.csproj
+          -c Release -r ${{ matrix.rid }}
+          --self-contained true
+          /p:PublishAot=true
+          /p:TreatWarningsAsErrors=true
+
+      - name: Smoke test (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ARB="$PWD/src/Arborist.CLI/bin/Release/net11.0/${{ matrix.rid }}/publish/${{ matrix.binary }}"
+          test -x "$ARB"
+          TMP="$(mktemp -d)"
+          export HOME="$TMP/home"
+          export ARBORIST_HOME="$TMP/config"
+          mkdir -p "$HOME" "$ARBORIST_HOME" "$TMP/src" "$TMP/remotes"
+          git config --global user.name test
+          git config --global user.email test@example.com
+          git config --global init.defaultBranch main
+
+          git init -q --bare "$TMP/remotes/smoke.git"
+          git clone -q "$TMP/remotes/smoke.git" "$TMP/src/smoke"
+          echo hi > "$TMP/src/smoke/README.md"
+          git -C "$TMP/src/smoke" add README.md
+          git -C "$TMP/src/smoke" commit -qm "init"
+          git -C "$TMP/src/smoke" push -q -u origin main
+          git -C "$TMP/src/smoke" remote set-head origin -a
+
+          cat > "$ARBORIST_HOME/config.toml" <<EOF
+          schema_version = 1
+          [forest]
+          root = "$TMP/forest"
+          [groves]
+          folder_slug = false
+          branch_pattern = "{key}"
+          stale_days = 30
+          EOF
+
+          "$ARB" forest add "$TMP/src/smoke" --json | grep -q '"provider"'
+          "$ARB" new t1 --repos smoke --json | grep -q '"ok":true'
+          "$ARB" path t1 | grep -q "forest/t1"
+          "$ARB" status --offline --json | grep -q '"schemaVersion":1'
+          test "x$("$ARB" prompt)" = "x" # outside a grove prints nothing
+          (cd "$TMP/forest/t1/smoke" && "$ARB" prompt | grep -q '^t1')
+          "$ARB" prune --json | grep -q '"dryRun":true'
+          "$ARB" doctor --json | grep -q '"schemaVersion":1'
+          rm -rf "$TMP"
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arb = "$env:PWD/src/Arborist.CLI/bin/Release/net11.0/${{ matrix.rid }}/publish/${{ matrix.binary }}"
+          if (-not (Test-Path $arb)) { throw "missing binary: $arb" }
+          $tmp = New-Item -ItemType Directory -Force (Join-Path $env:TEMP ("arb-smoke-" + [guid]::NewGuid()))
+          $env:HOME = "$tmp/home"
+          $env:ARBORIST_HOME = "$tmp/config"
+          New-Item -ItemType Directory -Force "$env:HOME", "$env:ARBORIST_HOME", "$tmp/src", "$tmp/remotes" | Out-Null
+          git config --global user.name test
+          git config --global user.email test@example.com
+          git config --global init.defaultBranch main
+          git init -q --bare "$tmp/remotes/smoke.git"
+          git clone -q "$tmp/remotes/smoke.git" "$tmp/src/smoke"
+          Set-Content "$tmp/src/smoke/README.md" hi
+          git -C "$tmp/src/smoke" add README.md
+          git -C "$tmp/src/smoke" commit -qm init
+          git -C "$tmp/src/smoke" push -q -u origin main
+          git -C "$tmp/src/smoke" remote set-head origin -a
+          Set-Content "$env:ARBORIST_HOME/config.toml" "schema_version = 1`n[forest]`nroot = `"$tmp/forest`"`n[groves]`nfolder_slug = false`nbranch_pattern = `"{key}`"`nstale_days = 30`n"
+          (& $arb forest add "$tmp/src/smoke" --json) -match 'provider' | Out-Null
+          (& $arb new t1 --repos smoke --json) -match 'ok' | Out-Null
+          ((& $arb path t1)) -match 'forest/t1' | Out-Null
+          (& $arb status --offline --json) -match 'schemaVersion' | Out-Null
+          (& $arb prune --json) -match 'dryRun' | Out-Null
+          (& $arb doctor --json) -match 'schemaVersion' | Out-Null
+          Remove-Item -Recurse -Force $tmp
+
+      - name: Upload binary
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: arb-${{ matrix.rid }}
+          path: |
+            src/Arborist.CLI/bin/Release/net11.0/${{ matrix.rid }}/publish/${{ matrix.binary }}
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          mkdir -p dist
+          cp "src/Arborist.CLI/bin/Release/net11.0/${{ matrix.rid }}/publish/${{ matrix.binary }}" "dist/arb-${{ matrix.rid }}${{ runner.os == 'Windows' && '.exe' || '' }}"
+          # tar the binary so Linux/macOS keep the exec bit; zip is fine for Windows.
+          if [[ "${{ runner.os }}" != "Windows" ]]; then
+            (cd dist && tar -czf "arb-${{ matrix.rid }}.tar.gz" "arb-${{ matrix.rid }}" && rm "arb-${{ matrix.rid }}")
+          else
+            (cd dist && zip -q "arb-${{ matrix.rid }}.zip" "arb-${{ matrix.rid }}.exe" && rm "arb-${{ matrix.rid }}.exe")
+          fi
+          gh release upload "$tag" dist/* --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
