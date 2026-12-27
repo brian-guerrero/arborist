@@ -73,6 +73,12 @@ internal static class ArbUi
         => IsInteractive && !options.Json;
 
     /// <summary>
+    /// While a view owns the terminal, ISIG is off, so keyboard Ctrl+C arrives as a plain
+    /// '\x03' key instead of SIGINT (AC-Q8). Every view treats that key as cancel or quit.
+    /// </summary>
+    private static bool IsCtrlC(KeyEventArgs e) => e.Char == '\x03';
+
+    /// <summary>
     /// Runs an inline live region. Key-driven exits flow through the update callback, which the
     /// host runs after each input event. Ctrl+C (SIGINT) and SIGTERM stop the app itself so the
     /// host's finally block disposes it, which restores the terminal on exit, error, or Ctrl+C
@@ -80,17 +86,54 @@ internal static class ArbUi
     /// </summary>
     private static void Run(Visual root, Func<TerminalLoopResult> onUpdate, bool mouse)
     {
-        if (OperatingSystem.IsWindows())
+        // AC-Q7: re-apply the pre-view termios settings no matter how the view ends. The views
+        // switch the tty to raw mode; a leak in the library's scope cleanup would leave the
+        // user's shell unable to echo typed characters, so this net restores it unconditionally.
+        byte[]? savedTermios = PosixTermios.Snapshot();
+        try
         {
-            ConsoleCancelEventHandler handler = (_, e) =>
+            if (OperatingSystem.IsWindows())
             {
+                ConsoleCancelEventHandler handler = (_, e) =>
+                {
+                    if (root.App is { } app)
+                    {
+                        e.Cancel = true;
+                        app.Stop();
+                    }
+                };
+                Console.CancelKeyPress += handler;
+                try
+                {
+                    Terminal.Live(
+                        root,
+                        onUpdate,
+                        new TerminalLiveOptions { EnableMouse = mouse, MouseMode = TerminalMouseMode.Move });
+                }
+                finally
+                {
+                    Console.CancelKeyPress -= handler;
+                }
+
+                return;
+            }
+
+            void HandleSignal(PosixSignalContext context)
+            {
+                // Only intercept the signal once the view owns the terminal; before that, the
+                // default behavior is correct because no raw mode has been entered.
                 if (root.App is { } app)
                 {
-                    e.Cancel = true;
+                    context.Cancel = true;
                     app.Stop();
                 }
-            };
-            Console.CancelKeyPress += handler;
+            }
+
+            List<PosixSignalRegistration> registrations =
+            [
+                PosixSignalRegistration.Create(PosixSignal.SIGINT, HandleSignal),
+                PosixSignalRegistration.Create(PosixSignal.SIGTERM, HandleSignal),
+            ];
             try
             {
                 Terminal.Live(
@@ -100,41 +143,37 @@ internal static class ArbUi
             }
             finally
             {
-                Console.CancelKeyPress -= handler;
+                foreach (PosixSignalRegistration registration in registrations)
+                {
+                    registration.Dispose();
+                }
             }
-
-            return;
-        }
-
-        void HandleSignal(PosixSignalContext context)
-        {
-            // Only intercept the signal once the view owns the terminal; before that, the
-            // default behavior is correct because no raw mode has been entered.
-            if (root.App is { } app)
-            {
-                context.Cancel = true;
-                app.Stop();
-            }
-        }
-
-        List<PosixSignalRegistration> registrations =
-        [
-            PosixSignalRegistration.Create(PosixSignal.SIGINT, HandleSignal),
-            PosixSignalRegistration.Create(PosixSignal.SIGTERM, HandleSignal),
-        ];
-        try
-        {
-            Terminal.Live(
-                root,
-                onUpdate,
-                new TerminalLiveOptions { EnableMouse = mouse, MouseMode = TerminalMouseMode.Move });
         }
         finally
         {
-            foreach (PosixSignalRegistration registration in registrations)
+            // AC-Q7: stop the UI library's input worker before restoring. The worker's stop
+            // path re-applies a termios snapshot taken while the view held the terminal; if it
+            // ran at process exit instead, it would clobber every earlier restore and leave
+            // the user's shell without echo. Stopping it here makes that restore happen first,
+            // so the snapshot re-applied below is the final word.
+            TryStopInputWorker();
+            PosixTermios.Restore(savedTermios);
+        }
+    }
+
+    private static void TryStopInputWorker()
+    {
+        try
+        {
+            TerminalInstance? instance = XenoAtom.Terminal.Terminal.Instance;
+            if (instance is { IsInputRunning: true })
             {
-                registration.Dispose();
+                instance.StopInputAsync().GetAwaiter().GetResult();
             }
+        }
+        catch (Exception)
+        {
+            // Best-effort: PosixTermios.Restore is the actual safety net.
         }
     }
 
@@ -181,6 +220,14 @@ internal static class ArbUi
         int lastY = -1;
         ArbInputRoot root = new()
         {
+            KeyHandler = e =>
+            {
+                if (IsCtrlC(e))
+                {
+                    stop.Value = true;
+                    e.Handled = true;
+                }
+            },
             PointerPressedHandler = e =>
             {
                 if (e.Button != TerminalMouseButton.Left)
@@ -214,7 +261,7 @@ internal static class ArbUi
                 .Padding(1)
                 .Content(
                     new VStack(
-                        new TextBlock("↑/↓ or type to jump · Enter opens · click selects · double-click opens · Esc cancels"),
+                        new TextBlock("↑/↓ or type to jump · Enter opens · click selects · double-click opens · Esc or Ctrl+C cancels"),
                         list)
                     .Spacing(1)));
 
@@ -265,7 +312,12 @@ internal static class ArbUi
         {
             KeyHandler = e =>
             {
-                if (e.Modifiers == TerminalModifiers.None && e.Char is ' ')
+                if (IsCtrlC(e))
+                {
+                    stop.Value = true;
+                    e.Handled = true;
+                }
+                else if (e.Modifiers == TerminalModifiers.None && e.Char is ' ')
                 {
                     // The VT decoder reports a typed space as plain text, not
                     // TerminalKey.Space, so the tick is applied here.
@@ -290,7 +342,7 @@ internal static class ArbUi
                     new VStack(
                         new TextBlock("Tick the repositories to include:"),
                         list,
-                        new TextBlock(() => $"{Ticked()} of {repos.Count} ticked · Space/Enter/click ticks · Ctrl+A all · Ctrl+N invert · a accepts · Esc cancels"))
+                        new TextBlock(() => $"{Ticked()} of {repos.Count} ticked · Space/Enter/click ticks · Ctrl+A all · Ctrl+N invert · a accepts · Esc or Ctrl+C cancels"))
                     .Spacing(1)));
 
         Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
@@ -365,7 +417,12 @@ internal static class ArbUi
             {
                 KeyHandler = e =>
                 {
-                    if (e.Modifiers == TerminalModifiers.None && e.Char is ' ')
+                    if (IsCtrlC(e))
+                    {
+                        stop.Value = true;
+                        e.Handled = true;
+                    }
+                    else if (e.Modifiers == TerminalModifiers.None && e.Char is ' ')
                     {
                         // The VT decoder reports a typed space as plain text, not
                         // TerminalKey.Space, so the tick is applied here.
@@ -390,7 +447,7 @@ internal static class ArbUi
                         new VStack(
                             new TextBlock("Tick the trees to remove. A grove is removed only when all its trees are ticked and safe."),
                             list,
-                            new TextBlock(() => "Space/Enter/click ticks a tree · Ctrl+A all · Ctrl+N invert · a reviews the removal · Esc cancels"))
+                            new TextBlock(() => "Space/Enter/click ticks a tree · Ctrl+A all · Ctrl+N invert · a reviews the removal · Esc or Ctrl+C cancels"))
                         .Spacing(1)));
 
             Run(review, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
@@ -434,6 +491,7 @@ internal static class ArbUi
     {
         State<bool> stop = new(false);
         bool confirmed = false;
+        bool cancelled = false;
         bool sawKey = false;
 
         ArbInputRoot root = new()
@@ -447,6 +505,10 @@ internal static class ArbUi
                 {
                     confirmed = true;
                 }
+                else if (IsCtrlC(e))
+                {
+                    cancelled = true;
+                }
 
                 e.Handled = true;
                 stop.Value = true;
@@ -458,10 +520,15 @@ internal static class ArbUi
                 .Content(
                     new VStack(
                         new TextBlock($"About to remove {count} tree(s) and any grove they empty."),
-                        new TextBlock("Type y to remove, or any other key to go back. Esc cancels."))
+                        new TextBlock("Type y to remove, or any other key to go back. Esc or Ctrl+C cancels."))
                     .Spacing(1)));
 
         Run(root, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
+        if (cancelled)
+        {
+            return ConfirmResult.Cancelled;
+        }
+
         if (confirmed)
         {
             return ConfirmResult.Confirmed;
@@ -517,7 +584,7 @@ internal static class ArbUi
                         // Keep the last rendered state; the next 'r' tries again.
                     }
                 }
-                else if (e.Char is 'q' or 'Q')
+                else if (e.Char is 'q' or 'Q' || IsCtrlC(e))
                 {
                     stop.Value = true;
                 }
@@ -526,7 +593,7 @@ internal static class ArbUi
 
         List<Visual> content = lines.Select<State<string>, Visual>(line => new TextBlock(() => line.Value)).ToList();
         content.Add(new TextBlock(string.Empty));
-        content.Add(new TextBlock("r refresh · q quit · Esc quits"));
+        content.Add(new TextBlock("r refresh · q, Esc, or Ctrl+C quits"));
         root.Content(
             new Group("arb status")
                 .Padding(1)

@@ -33,6 +33,7 @@ pass() { PASS=$((PASS + 1)); echo "PASS $*"; }
 fail() { echo "FAIL $*" >&2; exit 1; }
 assert_contains() { [[ "$1" == *"$2"* ]] || fail "$3: expected to contain '$2', got: $1"; }
 assert_not_contains() { [[ "$1" != *"$2"* ]] || fail "$3: expected NOT to contain '$2'"; }
+assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; }
 
 make_repo() {
   local name="$1"
@@ -165,6 +166,25 @@ code=$?
 set -e
 [[ $code -eq 0 ]] || fail "AC-Q8 status Esc exit code $code"
 pass "AC-Q8: Esc quits the status view"
+
+# AC-Q7: quitting restores the tty the view switched to raw mode (echo + line editing).
+set +e
+run_pty 'q' "stty -g >$TMP/stty-before; $ARB; stty -g >$TMP/stty-after"
+code=$?
+set -e
+[[ $code -eq 0 ]] || fail "AC-Q7 stty check exit code $code"
+assert_eq "$(cat "$TMP/stty-after")" "$(cat "$TMP/stty-before")" "AC-Q7 termios restored after quit"
+pass "AC-Q7: quitting the status view restores termios (echo and canonical mode)"
+
+# AC-Q8/Q7: Ctrl+C is delivered as a key while the view owns the terminal; it quits and
+# the terminal is restored.
+set +e
+run_pty '\003' "$ARB; stty -g >$TMP/stty-after-ctrlc"
+code=$?
+set -e
+[[ $code -eq 0 ]] || fail "AC-Q8 Ctrl+C quit exit code $code"
+assert_eq "$(cat "$TMP/stty-after-ctrlc")" "$(cat "$TMP/stty-before")" "AC-Q7 termios restored after Ctrl+C"
+pass "AC-Q8: Ctrl+C quits the status view with the terminal restored"
 
 # AC-Q8: Ctrl+C (SIGINT) and a closing terminal (SIGTERM) exit the status view with the
 # terminal restored: the signal handler stops the app, whose dispose restores raw mode.
