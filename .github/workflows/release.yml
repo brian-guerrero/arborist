@@ -210,7 +210,8 @@ jobs:
           if [[ "${{ runner.os }}" != "Windows" ]]; then
             (cd dist && tar -czf "arb-${{ matrix.rid }}.tar.gz" "arb-${{ matrix.rid }}" && rm "arb-${{ matrix.rid }}")
           else
-            (cd dist && zip -q "arb-${{ matrix.rid }}.zip" "arb-${{ matrix.rid }}.exe" && rm "arb-${{ matrix.rid }}.exe")
+            # Git Bash on the Windows runner has no zip; Compress-Archive ships with PowerShell.
+            (cd dist && pwsh -NoProfile -Command "Compress-Archive -LiteralPath 'arb-${{ matrix.rid }}.exe' -DestinationPath 'arb-${{ matrix.rid }}.zip'" && rm "arb-${{ matrix.rid }}.exe")
           fi
           gh release upload "$tag" dist/* --clobber
         env:
