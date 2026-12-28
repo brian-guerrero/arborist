@@ -196,12 +196,18 @@ internal static class AgentsCommands
             CheckShellIntegration(shell, warnings);
         }
 
-        foreach (string optional in new[] { "gh", "herdr", "code", "rider" })
+        foreach (string optional in new[] { "gh", "herdr" })
         {
             if (!Open.OpenCommands.CommandExists(optional))
             {
                 warnings.Add($"Optional tool '{optional}' is not installed; its integration is disabled.");
             }
+        }
+
+        // One editor is enough; the ones the user does not use are not worth a warning.
+        if (string.IsNullOrWhiteSpace(config.Open.Ide) && !Open.OpenCommands.KnownIdes.Any(Open.OpenCommands.CommandExists))
+        {
+            warnings.Add("No known editor (Zed, VS Code, Rider, Visual Studio) is installed; set [open] ide to the command arb open should run.");
         }
 
         // AC-H8: a present-but-unconfigured herdr says so in doctor instead of failing silently.

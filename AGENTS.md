@@ -8,7 +8,7 @@
 - SDK pinned by `global.json` to `11.0.101` (net11.0). Use the repo's `dotnet`/SDK.
 - Restore/build: `dotnet build src/Arborist.CLI/Arborist.CLI.csproj -c Debug`
 - Run: `dotnet run --project src/Arborist.CLI/Arborist.CLI.csproj`
-- Solution: `Arborist.slnx` (includes `src/Arborist.CLI/Arborist.CLI.csproj`). Tests are the shell scripts in `tests/` (publish first: `dotnet publish src/Arborist.CLI/Arborist.CLI.csproj -c Release`, then run each `tests/*.sh`); CI is `.github/workflows/release.yml` (publish + smoke tests per platform).
+- Solution: `Arborist.slnx` (includes `src/Arborist.CLI/Arborist.CLI.csproj`). Tests are the shell scripts in `tests/` (publish first: `dotnet publish src/Arborist.CLI/Arborist.CLI.csproj -c Release`, then run `tests/sandbox.sh`, which runs every suite in parallel inside a sandbox; never bypass it by setting `ARB_SANDBOX` yourself, and try arb by hand in `tests/sandbox.sh shell`); CI is `.github/workflows/release.yml` (publish + smoke tests per platform).
 
 ## Project conventions / constraints
 - Central package management is enabled (`Directory.Packages.props`, `ManagePackageVersionsCentrally=true`). Add package versions in `Directory.Packages.props` and reference with `PackageReference` (no `Version` in csproj).

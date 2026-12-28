@@ -148,12 +148,15 @@ internal static class OpenCommands
         return new OpenResult($"Opened grove {grove.Name}.", warnings);
     }
 
+    /// <summary>Editor commands looked for when [open] ide is unset, in order of preference.</summary>
+    internal static readonly string[] KnownIdes = ["zeditor", "zed", "code", "rider", "devenv"];
+
     private static void LaunchIde(string? requested, ArboristConfig config, string grovePath, string workspacePath, List<string> warnings)
     {
         string? ide = requested ?? config.Open.Ide;
         if (string.IsNullOrWhiteSpace(ide))
         {
-            ide = new[] { "code", "rider", "devenv" }.FirstOrDefault(CommandExists);
+            ide = KnownIdes.FirstOrDefault(CommandExists);
             if (ide is not null)
             {
                 ConfigStore.SetIde(ide);
@@ -164,6 +167,13 @@ internal static class OpenCommands
         {
             warnings.Add($"No IDE found; generated {workspacePath} so you can open it manually.");
             return;
+        }
+
+        // "zed" names the editor; its command is zeditor on several Linux distributions, where
+        // `zed` can be the ZFS event daemon instead.
+        if (ide == "zed" && CommandExists("zeditor"))
+        {
+            ide = "zeditor";
         }
 
         string arguments = ide is "code" or "code-insiders" ? workspacePath : grovePath;

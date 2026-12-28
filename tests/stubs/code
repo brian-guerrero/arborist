@@ -1,0 +1,3 @@
+#!/bin/sh
+# Test stand-in: a suite must never start a real editor.
+exit 0

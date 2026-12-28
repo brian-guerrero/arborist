@@ -211,7 +211,7 @@ branch_pattern = "{key}"   # {slug} is also available
 stale_days = 30             # prune lists groves idle longer than this
 
 [open]
-ide = "code"                # code | rider | vs; detected if unset
+ide = "zed"                 # zed | code | rider | any command; detected if unset
 
 [ui]
 mouse = true                # click/scroll in interactive views; --no-mouse overrides
@@ -263,7 +263,7 @@ dotnet publish src/Arborist.CLI/Arborist.CLI.csproj -c Release -r linux-x64 \
 
 - .NET 11, SDK pinned by `global.json`; packages managed centrally in `Directory.Packages.props`.
 - Native AOT with trim/AOT analyzers on — a warning fails the build; the only third-party dependencies are `Tomlyn` (source-generated) and `XenoAtom.Terminal.UI`.
-- `tests/*.sh` run against the published binary and cover the acceptance criteria end to end:
+- `tests/sandbox.sh` runs every suite against the published binary in a sandbox that cannot reach your desktop, editor, or herdr session; `tests/sandbox.sh shell` opens a shell there with a demo forest. Single suites sandbox themselves:
 
 ```bash
 ARB=src/Arborist.CLI/bin/Release/net11.0/linux-x64/publish/arb tests/ac-mvp.sh

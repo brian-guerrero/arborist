@@ -101,7 +101,7 @@ Each criterion is testable from the command line. IDs are stable so tests and is
 
 ### Open and IDE
 
-- **AC-O1** `arb open <grove>` launches the configured IDE. For VS Code it opens a generated `.code-workspace` file stored in the grove folder; for other IDEs it opens the grove folder. Core does not generate solution files.
+- **AC-O1** `arb open <grove>` launches the configured IDE. For VS Code it opens a generated `.code-workspace` file stored in the grove folder; for Zed and other IDEs it opens the grove folder. When none is configured, the first of Zed, VS Code, Rider, and Visual Studio found on PATH is used and remembered. Core does not generate solution files.
 - **AC-O2** Generated workspace files never appear in a repository’s `git status`.
 - **AC-O3** When herdr is detected, `arb open --herdr` creates a herdr workspace for the grove with the panes described under First-class herdr integration.
 
@@ -379,7 +379,7 @@ folder_slug = false              # true names folders <key>-<slug>
 branch_pattern = "{key}"         # {slug} is also available
 
 [open]
-ide = "code"                     # code | rider | vs
+ide = "zed"                      # zed | code | rider | any command
 
 [ui]
 mouse = true                     # click, double-click, and wheel in interactive views
