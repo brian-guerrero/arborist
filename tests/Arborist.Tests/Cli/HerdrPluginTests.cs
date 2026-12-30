@@ -36,10 +36,17 @@ public sealed class HerdrPluginTests : ForestTest
     private CliResult RunViewWithInput(string input, string[] args, params Action<ViewDriver>[] views)
     {
         TextReader stdin = Console.In;
-        Console.SetIn(new StringReader(input));
+        using StringReader lines = new(input);
+        Console.SetIn(lines);
         try
         {
-            return RunView(args, views);
+            // Opening a view makes .NET read the real stdin again, where a prompt would wait
+            // forever, so the lines are put back before the view closes.
+            return RunView(args, [.. views.Select(script => (Action<ViewDriver>)(view =>
+            {
+                Console.SetIn(lines);
+                script(view);
+            }))]);
         }
         finally
         {
