@@ -128,10 +128,14 @@ internal static class NavigationCommands
     }
 
     public static string? CurrentGrove(ForestDocument document, ArboristConfig config)
+        => GroveAt(document, config, Directory.GetCurrentDirectory());
+
+    /// <summary>The grove whose folder contains a directory (AC-N12), or null.</summary>
+    public static string? GroveAt(ForestDocument document, ArboristConfig config, string directory)
     {
         try
         {
-            return ForestPaths.Resolve(document, config, Directory.GetCurrentDirectory()).Grove.Name;
+            return ForestPaths.Resolve(document, config, directory).Grove.Name;
         }
         catch (ArbException)
         {

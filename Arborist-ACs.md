@@ -229,12 +229,12 @@ Every `--json` command prints a single JSON object to stdout with a `schemaVersi
 
 herdr is the only tool arb supports in core. The integration lives in `integrations/herdr` and uses only the herdr CLI and its socket, with no SDK. Its pane and link-handler support must be confirmed against the current herdr plugin docs before building.
 
-- **AC-H1** The integration is a herdr plugin with a manifest, installable with herdr’s own plugin install or link command.
+- **AC-H1** The integration is a herdr plugin with a manifest, installable with herdr’s own plugin install or link command. The manifest contains no scripts: its commands run `arb herdr <entrypoint>`, which reads the grove from the context herdr passes. That command is internal to the manifest and is not listed in arb’s usage.
 - **AC-H2** The plugin declares actions for the common arb commands: open a grove, create a grove, sync, rebase, and a prune dry run.
-- **AC-H3** A grove status pane shows each tree’s branch, ahead and behind counts, and dirty state from `arb status --json`, and refreshes while the workspace is open.
+- **AC-H3** A grove status pane shows each tree’s branch, ahead and behind counts, and dirty state in the same view as `arb status --watch`, and refreshes while the workspace is open.
 - **AC-H4** A grove picker pane lists groves with the same matching as `arb go`, and choosing one opens or focuses that grove’s workspace.
 - **AC-H5** `arb open --herdr` creates a workspace named for the grove key, with one terminal pane per tree plus the status pane.
-- **AC-H6** Ticket keys and grove paths in pane output are link handlers that open the grove.
+- **AC-H6** `arborist://grove/<key>` links in pane output open the grove through a link handler. `arb new` prints the new grove’s key as such a link inside a herdr pane.
 - **AC-H7** When a grove is created or pruned, arb creates or closes its herdr workspace, and herdr’s `worktree.created` event is handled so groves made from herdr are registered in the forest.
 - **AC-H8** Without herdr installed, none of this runs and no command changes behavior.
 

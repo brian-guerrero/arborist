@@ -141,7 +141,8 @@ internal static class GroveCommands
             config,
             warnings);
 
-        WriteSimple(options, $"Created grove {key} at {grovePath} on branch {branch} with {repos.Count} tree(s).", warnings);
+        string shown = options.Json ? key : Herdr.HerdrPlugin.Link(key);
+        WriteSimple(options, $"Created grove {shown} at {grovePath} on branch {branch} with {repos.Count} tree(s).", warnings);
         return 0;
     }
 

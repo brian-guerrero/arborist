@@ -1,91 +1,92 @@
-# The arborist plugin for herdr (AC-H1): a manifest plus POSIX sh scripts that call the
-# arb CLI as their entire API. Install from this checkout with
+# The arborist plugin for herdr (AC-H1). There is no code here: herdr runs arb itself, and
+# `arb herdr <entrypoint>` reads the grove from the context herdr passes (HerdrPlugin.cs).
+# Install from a checkout with
 #   herdr plugin link <arborist-checkout>/integrations/herdr
 # or from GitHub with
 #   herdr plugin install <owner>/arborist/integrations/herdr
-#
-# AC-H2: actions for the common arb commands. AC-H3/H4: the status and picker panes.
-# AC-H6: arborist://grove/<key> links open the grove's workspace.
-# AC-H7: groves made from herdr are registered in the forest.
 id = "arborist"
 name = "Arborist"
-version = "1.0.0"
+version = "2.0.0"
 min_herdr_version = "0.7.0"
 description = "arb groves in herdr: a live grove status pane, a grove picker, and actions for the common arb commands"
 platforms = ["linux", "macos"]
 
+# AC-H2. Interactive commands need a terminal, so their actions open the popup panes below.
 [[actions]]
 id = "open"
 title = "arb: open this grove's workspace"
 contexts = ["workspace"]
-command = ["sh", "actions/open.sh"]
+command = ["arb", "herdr", "open"]
 
 [[actions]]
 id = "pick"
 title = "arb: pick a grove"
 contexts = ["workspace"]
-command = ["sh", "actions/pick.sh"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "arborist", "--entrypoint", "picker"]
 
 [[actions]]
 id = "new"
 title = "arb: create a grove"
 contexts = ["workspace"]
-command = ["sh", "actions/new.sh"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "arborist", "--entrypoint", "new"]
 
 [[actions]]
 id = "sync"
 title = "arb: sync this grove"
 contexts = ["workspace"]
-command = ["sh", "actions/sync.sh"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "arborist", "--entrypoint", "sync"]
 
 [[actions]]
 id = "rebase"
 title = "arb: rebase this grove"
 contexts = ["workspace"]
-command = ["sh", "actions/rebase.sh"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "arborist", "--entrypoint", "rebase"]
 
 [[actions]]
 id = "prune"
 title = "arb: prune dry run"
 contexts = ["workspace"]
-command = ["sh", "actions/prune.sh"]
+command = ["herdr", "plugin", "pane", "open", "--plugin", "arborist", "--entrypoint", "prune"]
 
-# AC-H3: one terminal pane per tree plus this status pane (opened by arb itself, or by hand).
+# AC-H3: the live status view for one grove. arb opens it next to the tree panes (AC-H5).
 [[panes]]
 id = "status"
 title = "Grove status"
-command = ["sh", "panes/status.sh"]
+placement = "split"
+command = ["arb", "herdr", "status"]
 
-# AC-H4: lists groves and resolves a typed query through `arb open`, so matching is
-# exactly `arb go`'s (AC-N7/N8). Choosing one opens or focuses that grove's workspace.
+# AC-H4: `arb go`'s picker; choosing a grove opens or focuses its workspace.
 [[panes]]
 id = "picker"
 title = "Grove picker"
-command = ["sh", "panes/picker.sh"]
+placement = "popup"
+command = ["arb", "herdr", "pick"]
 
-# Interactive arb views need a real terminal, so the actions open them as panes.
 [[panes]]
 id = "new"
 title = "arb new"
-command = ["sh", "panes/new.sh"]
-
-[[panes]]
-id = "prune"
-title = "arb prune (dry run review)"
-command = ["sh", "panes/prune.sh"]
+placement = "popup"
+command = ["arb", "herdr", "new"]
 
 [[panes]]
 id = "sync"
 title = "arb sync"
-command = ["sh", "panes/run.sh", "sync"]
+placement = "popup"
+command = ["arb", "herdr", "sync"]
 
 [[panes]]
 id = "rebase"
 title = "arb rebase"
-command = ["sh", "panes/run.sh", "rebase"]
+placement = "popup"
+command = ["arb", "herdr", "rebase"]
 
-# AC-H6: control-click a grove key or path (rendered as an arborist:// link by the panes)
-# to open that grove's workspace.
+[[panes]]
+id = "prune"
+title = "arb prune (dry run)"
+placement = "popup"
+command = ["arb", "herdr", "prune"]
+
+# AC-H6: control-click an arborist://grove/<key> link in any pane to open that grove.
 [[link_handlers]]
 id = "grove"
 title = "Open this grove's workspace"
@@ -95,4 +96,4 @@ action = "open"
 # AC-H7: a worktree created inside herdr registers its repository in the forest.
 [[events]]
 on = "worktree.created"
-command = ["sh", "events/worktree-created.sh"]
+command = ["arb", "herdr", "worktree-created"]

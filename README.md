@@ -239,7 +239,7 @@ herdr plugin link <arborist-checkout>/integrations/herdr   # or, from GitHub:
 herdr plugin install <owner>/arborist/integrations/herdr
 ```
 
-The plugin needs `jq`. `arb doctor` reports the plugin, the server, and herdr itself;
+The plugin is only a manifest: herdr runs `arb` itself, so `arb` must be on the herdr server's `PATH`. `arb doctor` reports the plugin, the server, and herdr itself;
 without any of them, every arb command works unchanged.
 
 ### Claude skill

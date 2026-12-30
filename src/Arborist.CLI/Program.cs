@@ -5,6 +5,7 @@ using Arborist.CLI.Extensions;
 using Arborist.CLI.Errors;
 using Arborist.CLI.Forest;
 using Arborist.CLI.Grove;
+using Arborist.CLI.Herdr;
 using Arborist.CLI.Navigation;
 using Arborist.CLI.Open;
 using Arborist.CLI.Output;
@@ -70,6 +71,7 @@ try
         ("ext", "disable") => ExtensionCommands.Disable(options, config),
         ("ext", "remove") => ExtensionCommands.Remove(options, config),
         ("ext", "trust") => ExtensionCommands.Trust(options, config),
+        ("herdr", _) => HerdrPlugin.Execute(options, config),
         ("x", _) => ExtensionCommands.Run(options, config),
         _ => throw UnknownCommand(options),
     };
