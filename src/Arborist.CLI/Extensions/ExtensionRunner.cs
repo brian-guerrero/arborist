@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Arborist.CLI.Config;
@@ -39,6 +40,7 @@ internal sealed class ExtensionContext
 /// <summary>
 /// Runs extension hooks: argv arrays (never shell strings), stdin closed, working directory set
 /// to the extension folder, ARB_* variables plus ARB_CONTEXT_JSON for the payload (AC-X3).
+/// Commands get the same folder and variables, but own the terminal (AC-X6).
 /// </summary>
 internal static class ExtensionRunner
 {
@@ -73,20 +75,33 @@ internal static class ExtensionRunner
         }
     }
 
-    public static void RunCommand(
+    /// <summary>Runs a command the user asked for: arb's own stdio, no timeout, and the command's
+    /// exit code as the result.</summary>
+    public static int RunCommand(
         ExtensionRecord record,
-        ExtensionManifest manifest,
         ExtensionCommandSpec command,
-        ExtensionContext context,
-        List<string> warnings)
+        IEnumerable<string> arguments,
+        ExtensionContext context)
     {
-        RunHook(
-            record,
-            new ExtensionHook { On = "command", Run = command.Run },
-            context.Event,
-            context,
-            warnings,
-            out _);
+        ProcessStartInfo startInfo = StartInfo(record, command.Run.Concat(arguments), context.Event, context);
+
+        // Ctrl+C reaches the command too; arb waits for it to decide what to do.
+        using PosixSignalRegistration interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, c => c.Cancel = true);
+        using PosixSignalRegistration quit = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, c => c.Cancel = true);
+        try
+        {
+            using Process process = Process.Start(startInfo)!;
+            process.WaitForExit();
+            return process.ExitCode;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            throw new ArbException(
+                "ext-failed",
+                $"Extension '{record.Id}' command '{command.Name}' could not run: {command.Run[0]}.",
+                $"Check that {command.Run[0]} exists and can be executed.",
+                1);
+        }
     }
 
     private static void RunHook(
@@ -98,54 +113,17 @@ internal static class ExtensionRunner
         out bool failed)
     {
         failed = false;
-        string executable = hook.Run[0];
         int timeoutSeconds = hook.TimeoutSeconds ?? DefaultTimeoutSeconds;
-
-        ProcessStartInfo startInfo = new()
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = record.Path,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            RedirectStandardInput = true,
-        };
-
-        if (!Path.IsPathRooted(executable))
-        {
-            // Relative names and paths resolve against the extension folder first, then PATH.
-            string local = Path.Combine(record.Path, executable);
-            if (File.Exists(local))
-            {
-                executable = local;
-                TryMakeExecutable(local);
-            }
-        }
-
-        startInfo.FileName = executable;
-        foreach (string argument in hook.Run.Skip(1))
-        {
-            startInfo.ArgumentList.Add(argument);
-        }
-
-        startInfo.Environment["ARB_BIN"] = Environment.ProcessPath ?? "arb";
-        startInfo.Environment["ARB_EVENT"] = eventName;
-        startInfo.Environment["ARB_EXT_ID"] = record.Id;
-        startInfo.Environment["ARB_FOREST_ROOT"] = ConfigStore.ForestRoot(context.Config);
-        startInfo.Environment["ARB_GROVE_KEY"] = context.Grove?.Name ?? string.Empty;
-        startInfo.Environment["ARB_GROVE_PATH"] = context.Grove is null
-            ? string.Empty
-            : ForestPaths.GrovePath(context.Document, context.Config, context.Grove);
-        string stateDir = Path.Combine(StateStore.ResolveHome(), "extensions-state", record.Id);
-        Directory.CreateDirectory(stateDir);
-        startInfo.Environment["ARB_EXT_CONFIG_DIR"] = stateDir;
-        startInfo.Environment["ARB_EXT_STATE_DIR"] = stateDir;
-        startInfo.Environment["ARB_CONTEXT_JSON"] = BuildContextJson(eventName, context, record.Id);
+        ProcessStartInfo startInfo = StartInfo(record, hook.Run, eventName, context);
+        startInfo.CreateNoWindow = true;
+        startInfo.RedirectStandardOutput = true;
+        startInfo.RedirectStandardError = true;
+        startInfo.RedirectStandardInput = true;
 
         try
         {
             using Process process = Process.Start(startInfo)
-                ?? throw new ArbException("internal", $"Could not start '{executable}' for extension '{record.Id}'.", string.Empty, 1);
+                ?? throw new ArbException("internal", $"Could not start '{startInfo.FileName}' for extension '{record.Id}'.", string.Empty, 1);
             process.StandardInput.Close(); // AC-X3: stdin is closed.
 
             Task<string> stdout = process.StandardOutput.ReadToEndAsync();
@@ -182,6 +160,48 @@ internal static class ExtensionRunner
             failed = true;
             warnings.Add($"Extension '{record.Id}' hook {eventName} could not run: {hook.Run[0]} ({e.Message})");
         }
+    }
+
+    private static ProcessStartInfo StartInfo(
+        ExtensionRecord record,
+        IEnumerable<string> run,
+        string eventName,
+        ExtensionContext context)
+    {
+        string executable = run.First();
+        ProcessStartInfo startInfo = new() { UseShellExecute = false, WorkingDirectory = record.Path };
+
+        if (!Path.IsPathRooted(executable))
+        {
+            // Relative names and paths resolve against the extension folder first, then PATH.
+            string local = Path.Combine(record.Path, executable);
+            if (File.Exists(local))
+            {
+                executable = local;
+                TryMakeExecutable(local);
+            }
+        }
+
+        startInfo.FileName = executable;
+        foreach (string argument in run.Skip(1))
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        startInfo.Environment["ARB_BIN"] = Environment.ProcessPath ?? "arb";
+        startInfo.Environment["ARB_EVENT"] = eventName;
+        startInfo.Environment["ARB_EXT_ID"] = record.Id;
+        startInfo.Environment["ARB_FOREST_ROOT"] = ConfigStore.ForestRoot(context.Config);
+        startInfo.Environment["ARB_GROVE_KEY"] = context.Grove?.Name ?? string.Empty;
+        startInfo.Environment["ARB_GROVE_PATH"] = context.Grove is null
+            ? string.Empty
+            : ForestPaths.GrovePath(context.Document, context.Config, context.Grove);
+        string stateDir = Path.Combine(StateStore.ResolveHome(), "extensions-state", record.Id);
+        Directory.CreateDirectory(stateDir);
+        startInfo.Environment["ARB_EXT_CONFIG_DIR"] = stateDir;
+        startInfo.Environment["ARB_EXT_STATE_DIR"] = stateDir;
+        startInfo.Environment["ARB_CONTEXT_JSON"] = BuildContextJson(eventName, context, record.Id);
+        return startInfo;
     }
 
     /// <summary>AC-X3: one JSON document with the event, forest root, grove, and the extension's config table.</summary>

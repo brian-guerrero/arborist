@@ -16,6 +16,9 @@ internal sealed class CliOptions
 
     public List<string> Positionals { get; }
 
+    /// <summary>Everything after `arb x &lt;extension&gt; &lt;command&gt;`, exactly as typed.</summary>
+    public string[] ExtensionArguments { get; init; } = [];
+
     public string? Command => Positionals.Count > 0 ? Positionals[0] : null;
 
     public string? SubCommand => Positionals.Count > 1 ? Positionals[1] : null;
@@ -80,7 +83,7 @@ internal static class CommandLine
           arb ext link <path>
           arb ext list
           arb ext enable|disable|remove|trust <extension>
-          arb x <extension> <command> [--grove <key>]
+          arb x <extension> <command> [--grove <key>] [args...]
 
         global options: --json, --quiet, --no-color, --verbose, --dry-run
         """;
@@ -102,9 +105,17 @@ internal static class CommandLine
         HashSet<string> flags = new(StringComparer.Ordinal);
         Dictionary<string, string> values = new(StringComparer.Ordinal);
         List<string> positionals = [];
+        string[] extensionArguments = [];
 
         for (int i = 0; i < args.Length; i++)
         {
+            if (positionals.Count == 3 && positionals[0] == "x")
+            {
+                // The rest belongs to the extension's command, including options arb knows.
+                extensionArguments = args[i..];
+                break;
+            }
+
             string arg = args[i];
             if (arg == "-h" || arg == "-")
             {
@@ -155,7 +166,7 @@ internal static class CommandLine
             }
         }
 
-        return new CliOptions(flags, values, positionals);
+        return new CliOptions(flags, values, positionals) { ExtensionArguments = extensionArguments };
     }
 
     public static ArbException UsageError(string message)

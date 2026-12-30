@@ -49,18 +49,15 @@ internal static class ShellScripts
         }
 
         _arb_complete() {
-            local cur word groves repos
+            local cur
             COMPREPLY=()
             cur="${COMP_WORDS[COMP_CWORD]}"
-            groves="$(command arb status --json 2>/dev/null | sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | tr '\n' ' ')"
             if [ "${COMP_WORDS[1]}" = "path" ] && [ "$COMP_CWORD" -ge 3 ]; then
-                local target="${COMP_WORDS[2]}"
-                repos="$(command arb status --json "$target" 2>/dev/null | sed -n 's/.*"repo":"\([^"]*\)".*/\1/p' | tr '\n' ' ')"
-                COMPREPLY=( $(compgen -W "$repos" -- "$cur") )
+                COMPREPLY=( $(compgen -W "$(command arb __complete repos "${COMP_WORDS[2]}" 2>/dev/null)" -- "$cur") )
             elif [ "$COMP_CWORD" -eq 2 ]; then
                 case "${COMP_WORDS[1]}" in
                     go|path|status|open|sync|rebase)
-                        COMPREPLY=( $(compgen -W "$groves" -- "$cur") ) ;;
+                        COMPREPLY=( $(compgen -W "$(command arb __complete groves 2>/dev/null)" -- "$cur") ) ;;
                 esac
             fi
         }
@@ -100,15 +97,16 @@ internal static class ShellScripts
 
         _arb() {
             local -a groves repos
-            groves=(${(f)"$(command arb status --json 2>/dev/null | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')"})
             if [[ "$words[2]" == "path" && $CURRENT -ge 4 ]]; then
-                repos=(${(f)"$(command arb status --json "$words[3]" 2>/dev/null | sed -n 's/.*"repo":"\([^"]*\)".*/\1/p')"})
+                repos=(${(f)"$(command arb __complete repos "$words[3]" 2>/dev/null)"})
                 _describe 'repository' repos
                 return
             fi
             if [[ $CURRENT -eq 3 ]]; then
                 case "$words[2]" in
-                    go|path|status|open|sync|rebase) _describe 'grove' groves ;;
+                    go|path|status|open|sync|rebase)
+                        groves=(${(f)"$(command arb __complete groves 2>/dev/null)"})
+                        _describe 'grove' groves ;;
                 esac
             fi
         }
@@ -140,8 +138,8 @@ internal static class ShellScripts
         end
 
         complete -c arb -f -n '__fish_use_subcommand' -a 'go cd path status new forest grove open sync rebase prune undo prompt doctor skill init'
-        complete -c arb -f -n '__fish_seen_subcommand_from go path status open sync rebase' -a '(command arb status --json 2>/dev/null | string match -r \'"name":"[^"]+"\' | string replace -r \'"name":"(.*)"\' \'$1\')'
-        complete -c arb -f -n '__fish_seen_subcommand_from path; and __fish_is_nth_token 3' -a '(command arb status --json (commandline -opc)[3] 2>/dev/null | string match -r \'"repo":"[^"]+"\' | string replace -r \'"repo":"(.*)"\' \'$1\')'
+        complete -c arb -f -n '__fish_seen_subcommand_from go path status open sync rebase' -a '(command arb __complete groves 2>/dev/null)'
+        complete -c arb -f -n '__fish_seen_subcommand_from path; and __fish_is_nth_token 3' -a '(command arb __complete repos (commandline -opc)[3] 2>/dev/null)'
         """;
 
     private const string PowerShell = """
@@ -180,11 +178,10 @@ internal static class ShellScripts
             $exe = (Get-Command -Name arb -All -ErrorAction SilentlyContinue |
                 Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1).Source
             if (-not $exe) { return }
-            $json = & $exe status --json 2>$null
-            if ($LASTEXITCODE -ne 0) { return }
-            $names = ($json | ConvertFrom-Json).groves.name
-            if ($tokens.Count -ge 3 -and $tokens[1] -eq 'path' -and $tokens.Count -ge 4) {
-                $names = (& $exe status --json $tokens[2] 2>$null | ConvertFrom-Json).groves.trees.repo
+            if ($tokens.Count -ge 4 -and $tokens[1] -eq 'path') {
+                $names = & $exe __complete repos $tokens[2] 2>$null
+            } else {
+                $names = & $exe __complete groves 2>$null
             }
             $names | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
                 [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)

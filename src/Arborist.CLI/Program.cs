@@ -9,6 +9,7 @@ using Arborist.CLI.Navigation;
 using Arborist.CLI.Open;
 using Arborist.CLI.Output;
 using Arborist.CLI.Prune;
+using Arborist.CLI.Shell;
 using Arborist.CLI.Status;
 using Arborist.CLI.Sync;
 using Arborist.CLI.Ui;
@@ -71,6 +72,7 @@ try
         ("ext", "remove") => ExtensionCommands.Remove(options, config),
         ("ext", "trust") => ExtensionCommands.Trust(options, config),
         ("x", _) => ExtensionCommands.Run(options, config),
+        ("__complete", _) => CompletionCommand.Execute(options, config),
         _ => throw UnknownCommand(options),
     };
 }

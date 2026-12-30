@@ -107,4 +107,98 @@ public sealed class ShellIntegrationTests : ForestTest
         Assert.IsFalse(current.StdErr.Contains("older arb", StringComparison.Ordinal), current.StdErr);
         Assert.IsFalse(current.StdErr.Contains("Shell integration for bash was not found", StringComparison.Ordinal), current.StdErr);
     }
+
+    /// <summary>Runs a shell with arb on PATH; skips the test where the shell is not installed.</summary>
+    private async Task<string[]> Complete(string shell, params string[] args)
+    {
+        if (!Environment.GetEnvironmentVariable("PATH")!.Split(Path.PathSeparator).Any(d => File.Exists(Path.Combine(d, shell))))
+        {
+            Assert.Inconclusive(shell + " is not installed.");
+        }
+
+        InstallArb();
+        CliResult result = await Execute(Root, shell, args);
+        Assert.AreEqual(0, result.ExitCode, result.Output);
+        Assert.AreEqual(string.Empty, result.StdErr);
+        return result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    /// <summary>What bash offers for the last word, asked the way readline asks.</summary>
+    private Task<string[]> CompleteBash(params string[] words)
+        => Complete("bash", ["--norc", "-c", """
+            eval "$(arb init bash)"
+            COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1))
+            _arb_complete
+            printf '%s\n' "${COMPREPLY[@]}"
+            """, "bash", .. words]);
+
+    private async Task AddTwoRepoGrove()
+    {
+        await AddRepos("repo-b");
+        await NewGrove("both", "repo-a,repo-b");
+    }
+
+    [TestMethod]
+    public async Task BashCompletesEveryGroveAndRepository()
+    {
+        await AddTwoRepoGrove();
+
+        CollectionAssert.AreEquivalent(new[] { "g1", "g2", "both" }, await CompleteBash("arb", "go", ""));
+        CollectionAssert.AreEquivalent(new[] { "g1", "g2" }, await CompleteBash("arb", "status", "g"));
+        CollectionAssert.AreEquivalent(new[] { "repo-a", "repo-b" }, await CompleteBash("arb", "path", "both", ""));
+        CollectionAssert.AreEquivalent(new[] { "repo-b" }, await CompleteBash("arb", "path", "both", "repo-b"));
+        CollectionAssert.AreEquivalent(Array.Empty<string>(), await CompleteBash("arb", "path", "nope", ""));
+    }
+
+    [TestMethod]
+    public async Task ZshCompletesEveryGroveAndRepository()
+    {
+        await AddTwoRepoGrove();
+        // Stand-ins for the completion system, which needs a line editor: they print what _arb offers.
+        Task<string[]> CompleteZsh(params string[] args) => Complete("zsh", ["-f", "-c", """
+            compdef() { }
+            _describe() { print -l -- "${(@P)2}" }
+            eval "$(arb init zsh)"
+            words=("$@"); CURRENT=$#
+            _arb
+            """, "zsh", .. args]);
+
+        CollectionAssert.AreEquivalent(new[] { "g1", "g2", "both" }, await CompleteZsh("arb", "go", ""));
+        CollectionAssert.AreEquivalent(new[] { "repo-a", "repo-b" }, await CompleteZsh("arb", "path", "both", ""));
+    }
+
+    [TestMethod]
+    public async Task FishCompletesEveryGroveAndRepository()
+    {
+        await AddTwoRepoGrove();
+        Task<string[]> CompleteFish(string line) => Complete("fish", "--no-config", "-c", $"arb init fish | source; complete -C '{line}'");
+
+        CollectionAssert.IsSubsetOf(new[] { "g1", "g2", "both" }, await CompleteFish("arb go "));
+        CollectionAssert.IsSubsetOf(new[] { "repo-a", "repo-b" }, await CompleteFish("arb path both "));
+    }
+
+    [TestMethod]
+    public async Task CompletionReadsOnlyForestState()
+    {
+        await AddTwoRepoGrove();
+        string log = Path.Combine(Root, "calls.log");
+        foreach (string tool in new[] { "git", "gh", "herdr" })
+        {
+            InstallStub(tool, $"echo {tool} >> '{log}'; exit 1");
+        }
+
+        CliResult groves = await RunCli("__complete", "groves");
+        CliResult repos = await RunCli("__complete", "repos", "both");
+
+        Assert.AreEqual("g1\ng2\nboth\n", groves.StdOut);
+        Assert.AreEqual("repo-a\nrepo-b\n", repos.StdOut);
+        Assert.IsFalse(File.Exists(log), "completion ran git, gh, or herdr");
+        foreach (string shell in new[] { "bash", "zsh", "fish", "pwsh" })
+        {
+            string script = (await RunCli("init", shell)).StdOut;
+            StringAssert.Contains(script, "__complete groves");
+            StringAssert.Contains(script, "__complete repos");
+            Assert.IsFalse(script.Contains("status --json", StringComparison.Ordinal), shell);
+        }
+    }
 }

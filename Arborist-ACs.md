@@ -298,7 +298,7 @@ run = ["./generate.sh"]
 
 - Environment variables: `ARB_BIN`, `ARB_EVENT`, `ARB_EXT_ID`, `ARB_FOREST_ROOT`, `ARB_GROVE_KEY`, `ARB_GROVE_PATH`, `ARB_EXT_CONFIG_DIR`, `ARB_EXT_STATE_DIR`.
 - `ARB_CONTEXT_JSON`: one JSON document with the event, the forest root, and the grove (key, slug, path, metadata, and each tree’s repository, path, and branch).
-- Stdin closed, working directory set to the extension folder.
+- Working directory set to the extension folder. Stdin is closed for hooks; a command run with `arb x` inherits the terminal.
 - The `arb` CLI with `--json` for anything else, such as `arb status --json` or `arb grove meta get`.
 
 **Grove metadata.** `arb grove meta get|set <name> [value]` stores small key-value data in the grove folder, such as a ticket URL or issue number. Extensions read and write it, so a debrief extension knows which ticket a grove belongs to. Metadata is removed with the grove.
@@ -316,7 +316,7 @@ run = ["./generate.sh"]
 - **AC-X3** For each event, arb runs the matching hooks in install order with the environment variables and `ARB_CONTEXT_JSON` above, stdin closed, and the extension folder as working directory.
 - **AC-X4** A hook on a blocking event aborts the operation when it exits non-zero, and arb exits with code 4 and error `extension-blocked`; a failing hook on any other event prints a warning and never changes the exit code.
 - **AC-X5** A hook that runs longer than 30 seconds, configurable per extension, is stopped and reported as a warning.
-- **AC-X6** `arb x <extension> <command>` runs an extension command from any directory, with the grove resolved from `--grove <key>` or the current directory.
+- **AC-X6** `arb x <extension> <command>` runs an extension command from any directory, with the grove resolved from `--grove <key>` or the current directory. Everything after `<command>` is passed to it unchanged, it owns stdin, stdout, and stderr with no timeout, and arb exits with its exit code. arb’s own options (`--json`, `--quiet`, …) go before `<command>`; `--grove` is read in either place.
 - **AC-X7** `arb grove meta get|set` reads and writes grove metadata as JSON and stores it inside the grove folder.
 - **AC-X8** Extensions that come from the forest do not run until trusted with `arb ext trust`, and a changed extension must be trusted again.
 - **AC-X9** Read-only commands (`status`, `path`, `go`, `prompt`) never run extensions, so they stay within their speed targets.
