@@ -24,7 +24,7 @@ A grove for ticket `t-90` across two repositories looks like:
 
 arb is a single Native AOT binary — no runtime, no background daemon, cold start under 100 ms. It needs only git ≥ 2.30; `gh`, IDEs, and everything else are optional and detected at run time. Safety is a contract, not a suggestion: `prune` is a dry run by default, nothing destructive happens without an explicit `--apply`/`--force` flag, and stdout stays machine-parseable (human messages go to stderr).
 
-> **Status:** early stage (v0.0.x). The command surface is implemented and exercised by [CI smoke tests](.github/workflows/release.yml) and the scripts in [`tests/`](tests/). The full acceptance criteria — including the first-class herdr integration — are defined and tracked in [Arborist-ACs.md](Arborist-ACs.md).
+> **Status:** early stage (v0.0.x). The command surface is implemented and exercised by [CI smoke tests](.github/workflows/release.yml) and the tests in [`tests/Arborist.Tests`](tests/Arborist.Tests/). The full acceptance criteria — including the first-class herdr integration — are defined and tracked in [Arborist-ACs.md](Arborist-ACs.md).
 
 ## Install
 
@@ -263,13 +263,15 @@ dotnet publish src/Arborist.CLI/Arborist.CLI.csproj -c Release -r linux-x64 \
 
 - .NET 11, SDK pinned by `global.json`; packages managed centrally in `Directory.Packages.props`.
 - Native AOT with trim/AOT analyzers on — a warning fails the build; the only third-party dependencies are `Tomlyn` (source-generated) and `XenoAtom.Terminal.UI`.
-- `tests/sandbox.sh` runs every suite against the published binary in a sandbox that cannot reach your desktop, editor, or herdr session; `tests/sandbox.sh shell` opens a shell there with a demo forest. Single suites sandbox themselves:
+- `dotnet test` runs the tests in throwaway forests that cannot reach your desktop, editor, or herdr session. Set `ARB` to test a published binary, startup budgets included; `tests/sandbox.sh shell` opens an isolated shell with a demo forest to try arb in.
 
 ```bash
-ARB=src/Arborist.CLI/bin/Release/net11.0/linux-x64/publish/arb tests/ac-mvp.sh
+dotnet test tests/Arborist.Tests/Arborist.Tests.csproj
+ARB=$PWD/src/Arborist.CLI/bin/Release/net11.0/linux-x64/publish/arb \
+  dotnet test tests/Arborist.Tests/Arborist.Tests.csproj
 ```
 
-- CI ([`.github/workflows/release.yml`](.github/workflows/release.yml)) builds and smoke-tests all five RIDs on every push and attaches the binaries to `v*` tag releases.
+- CI ([`.github/workflows/release.yml`](.github/workflows/release.yml)) builds and smoke-tests all five RIDs and runs the tests on Linux on every push, and attaches the binaries to `v*` tag releases.
 
 The authoritative product spec — every acceptance criterion, the full JSON schema, and the exit-code contract — is [Arborist-ACs.md](Arborist-ACs.md).
 

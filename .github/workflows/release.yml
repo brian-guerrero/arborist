@@ -16,6 +16,26 @@ env:
   DOTNET_NOLOGO: '1'
 
 jobs:
+  test:
+    name: test (linux-x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Publish Native AOT
+        run: dotnet publish src/Arborist.CLI/Arborist.CLI.csproj -c Release -r linux-x64
+
+      # The startup budgets need an idle machine, which a shared runner is not.
+      - name: Test the published binary
+        run: >
+          ARB="$PWD/src/Arborist.CLI/bin/Release/net11.0/linux-x64/publish/arb"
+          dotnet test tests/Arborist.Tests/Arborist.Tests.csproj --filter "TestCategory!=Budget"
+
   build:
     name: build-and-smoke (${{ matrix.rid }})
     runs-on: ${{ matrix.os }}

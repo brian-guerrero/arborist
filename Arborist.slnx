@@ -1,3 +1,6 @@
 <Solution>
   <Project Path="src/Arborist.CLI/Arborist.CLI.csproj" />
+  <Folder Name="/tests/">
+    <Project Path="tests/Arborist.Tests/Arborist.Tests.csproj" />
+  </Folder>
 </Solution>

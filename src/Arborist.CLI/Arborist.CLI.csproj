@@ -28,4 +28,8 @@
     <PackageReference Include="Tomlyn" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Arborist.Tests" />
+  </ItemGroup>
+
 </Project>

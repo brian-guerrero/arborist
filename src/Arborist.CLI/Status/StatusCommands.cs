@@ -15,7 +15,7 @@ internal static class StatusCommands
     public static int Show(CliOptions options, ArboristConfig config)
     {
         bool watch = options.Has("--watch");
-        if (watch && (Console.IsInputRedirected || Console.IsOutputRedirected))
+        if (watch && !Ui.ArbUi.IsInteractive)
         {
             throw CommandLine.UsageError("--watch requires a TTY.");
         }

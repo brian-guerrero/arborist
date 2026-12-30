@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# Runs arb's tests, or a shell to try arb in, cut off from the real desktop and herdr session.
+# A place to try arb in, cut off from the real desktop and herdr session.
 #
-#   tests/sandbox.sh                  run every suite (in parallel with bubblewrap)
-#   tests/sandbox.sh ac-q8 ac-x       run some suites
 #   tests/sandbox.sh shell            a shell with arb on PATH and a small demo forest
 #   tests/sandbox.sh run <cmd...>     run any command inside
 #
-# Every suite re-runs itself through `run`, so tests/ac-*.sh is safe to start directly too.
+# The tests are in tests/Arborist.Tests (`dotnet test`) and isolate themselves.
 #
 # With bubblewrap (Linux) the inside has an empty home, /tmp, and /run, no network, and its own
 # processes, so no herdr, Wayland, D-Bus, or editor socket is reachable. Elsewhere the
@@ -44,7 +42,7 @@ run() {
     fi
     # The repository and the binary are mounted last because they usually live in the home.
     exec bwrap --ro-bind / / --dev /dev --proc /proc "${tmp[@]}" \
-      --tmpfs /home --tmpfs /root --tmpfs /run --dir /tmp/opencode --dir /home/sandbox \
+      --tmpfs /home --tmpfs /root --tmpfs /run --dir /home/sandbox \
       --ro-bind "$ROOT" "$ROOT" --ro-bind-try "$(dirname "$ARB")" "$(dirname "$ARB")" \
       --unshare-pid --unshare-net --unshare-ipc --die-with-parent --chdir "$ROOT" \
       env -i "${env[@]}" HOME=/home/sandbox PATH="$TESTS/stubs:/usr/local/bin:/usr/bin:/bin" "$@"
@@ -52,43 +50,10 @@ run() {
 
   local home
   home="$(mktemp -d "${TMPDIR:-/tmp}/arb-sandbox-home.XXXXXX")"
-  mkdir -p /tmp/opencode
   local code=0
   env -i "${env[@]}" HOME="$home" PATH="$TESTS/stubs:$PATH" "$@" || code=$?
   rm -rf "$home"
   exit "$code"
-}
-
-suites() {
-  local names=("$@") out failed=0 name
-  if [[ ${#names[@]} -eq 0 ]]; then
-    for name in "$TESTS"/ac-*.sh; do names+=("$(basename "$name" .sh)"); done
-  fi
-  out="$(mktemp -d "${TMPDIR:-/tmp}/arb-suites.XXXXXX")"
-  # Without separate process lists, ac-q8 could signal another suite's arb: go one by one.
-  local parallel=1
-  has_bwrap || parallel=0
-  for name in "${names[@]}"; do
-    [[ -f "$TESTS/$name.sh" ]] || { echo "No such suite: $name" >&2; exit 2; }
-    (
-      code=0
-      bash "$TESTS/$name.sh" > "$out/$name" 2>&1 || code=$?
-      echo "$code" > "$out/$name.code"
-    ) &
-    [[ "$parallel" == 1 ]] || wait
-  done
-  wait
-  for name in "${names[@]}"; do
-    if [[ "$(cat "$out/$name.code")" == 0 ]]; then
-      echo "ok    $name: $(tail -n 1 "$out/$name")"
-    else
-      failed=1
-      echo "FAIL  $name"
-      sed 's/^/      /' "$out/$name" | tail -n 40
-    fi
-  done
-  rm -rf "$out"
-  exit "$failed"
 }
 
 # Runs inside the sandbox: a forest with two repos and two groves to play with.
@@ -120,6 +85,6 @@ case "${1:-}" in
   run) shift; run "$@" ;;
   shell) run bash "$TESTS/sandbox.sh" demo ;;
   demo) [[ -n "${ARB_SANDBOX:-}" ]] || { echo "Use: tests/sandbox.sh shell" >&2; exit 2; }; demo ;;
-  -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) suites "$@" ;;
+  -h|--help|"") sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "Unknown mode '$1'; see tests/sandbox.sh --help" >&2; exit 2 ;;
 esac

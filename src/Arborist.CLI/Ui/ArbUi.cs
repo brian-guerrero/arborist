@@ -60,7 +60,10 @@ internal static class ArbUi
         }
     }
 
-    public static bool IsInteractive => !Console.IsInputRedirected && !Console.IsOutputRedirected;
+    public static bool IsInteractive => TestHost is not null || (!Console.IsInputRedirected && !Console.IsOutputRedirected);
+
+    /// <summary>Set by tests to run the views over an in-memory terminal; null in production.</summary>
+    internal static Action<Visual, ViewLayout, Func<TerminalLoopResult>, bool>? TestHost { get; set; }
 
     public static bool MouseEnabled(CliOptions options, ArboristConfig config)
         => IsInteractive && !options.Has("--no-mouse") && config.Ui.Mouse;
@@ -87,6 +90,12 @@ internal static class ArbUi
     /// </summary>
     internal static void Run(Visual root, ViewLayout layout, Func<TerminalLoopResult> update, bool mouse)
     {
+        if (TestHost is { } testHost)
+        {
+            testHost(root, layout, update, mouse);
+            return;
+        }
+
         // Background git reads block pool threads while their output is read on others. The
         // pool grows by about one thread at a time, which would stall the first refresh.
         ThreadPool.GetMinThreads(out int workers, out int completion);
