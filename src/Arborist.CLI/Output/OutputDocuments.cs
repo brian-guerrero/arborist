@@ -89,6 +89,11 @@ internal sealed class TreeStatus
     [JsonPropertyName("pruneCandidate")]
     public PruneCandidateInfo? PruneCandidate { get; init; }
 
+    /// <summary>Why git could not report on the tree in time; its branch and counts are unknown
+    /// then. Null otherwise.</summary>
+    [JsonPropertyName("error")]
+    public string? Error { get; init; }
+
     [JsonPropertyName("state")]
     public string State { get; init; } = "active";
 }

@@ -27,6 +27,9 @@ internal sealed class PruneTreeModel
     /// </summary>
     public required string Reason { get; init; }
 
+    /// <summary>True when git could not report on the tree in time; such a tree is always locked.</summary>
+    public bool Unknown { get; init; }
+
     /// <summary>
     /// True when the review refuses to tick the tree: uncommitted changes, unpushed commits,
     /// or a merged branch with local commits while <c>--force-local-commits</c> is not passed.
@@ -43,7 +46,7 @@ internal sealed class PruneTreeModel
     public bool Candidate => Reason.Length > 0;
 
     /// <summary>False while the tree has uncommitted files or unpushed commits (JSON contract).</summary>
-    public bool Safe => DirtyFiles == 0 && Ahead == 0;
+    public bool Safe => !Unknown && DirtyFiles == 0 && Ahead == 0;
 }
 
 /// <summary>One grove in the prune review, with every tree it holds.</summary>

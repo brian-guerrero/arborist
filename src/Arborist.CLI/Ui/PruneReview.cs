@@ -58,6 +58,7 @@ internal sealed class PruneRow
                 new(tree.Behind > 0 ? $" ↓{tree.Behind}" : string.Empty, Color: "cyan"),
                 new(tree.DirtyFiles > 0 ? $" ●{tree.DirtyFiles}" : string.Empty, Color: "yellow"),
                 new(tree.Reason.Length > 0 ? $"  [{tree.Reason}]" : string.Empty, Fit.DropLast),
+                new(tree.Unknown ? "  unknown" : string.Empty, Color: "yellow"),
                 new(tree.Locked ? "  LOCKED" : string.Empty, Color: "red"),
                 new($"  {tree.Path}", Fit.DropFirst),
             ];
