@@ -173,6 +173,22 @@ public sealed class PruneReviewViewTests : ForestTest
     }
 
     [TestMethod]
+    public async Task AGroveWithNothingRemovableDoesNotLookTicked()
+    {
+        await DirtyGrove("locked");
+        await MergedGrove("merged", "repo-a");
+
+        RunView(["prune"], view =>
+        {
+            Ready(view);
+            string Row(string text) => view.Screen.Split('\n').Single(line => line.Contains(text, StringComparison.Ordinal));
+            StringAssert.Contains(Row("[1/1 ticked]"), "☑");
+            Assert.IsFalse(Row("[nothing removable]").Contains('☑'), view.Screen);
+            view.Key(TerminalKey.Escape);
+        });
+    }
+
+    [TestMethod]
     public async Task ForceLocalCommitsUnlocksAMergedBranchWithLocalCommits()
     {
         await NewGrove("manual", "repo-a");

@@ -126,4 +126,159 @@ public sealed class PruneTests : ForestTest
 
         Assert.AreEqual(0, status.Json["groves"]!.AsArray().Count(g => g?["name"]?.ToString() == "gone"));
     }
+
+    /// <summary>A grove with two commits, pushed to its own branch on origin.</summary>
+    private async Task PushedGroveAsync(string grove)
+    {
+        await NewGrove(grove);
+        string tree = TreePath(grove, "repo-a");
+        CommitFile(tree, "one.txt", "one", "first");
+        CommitFile(tree, "two.txt", "two", "second");
+        Git(tree, "push", "-q", "-u", "origin", grove);
+    }
+
+    /// <summary>Changes main on origin from another clone, as a merge button does, and fetches it.
+    /// The source clone's own main stays behind.</summary>
+    private void OnServer(Action<string> change)
+    {
+        string server = Path.Combine(Root, "server");
+        if (!Directory.Exists(server))
+        {
+            Git(Root, "clone", "-q", Path.Combine(Root, "remotes", "repo-a.git"), server);
+            Git(server, "config", "user.name", "server");
+            Git(server, "config", "user.email", "server@example.com");
+        }
+
+        Git(server, "fetch", "-q");
+        change(server);
+        Git(server, "push", "-q", "origin", "main");
+        Git(SourcePath("repo-a"), "fetch", "-q");
+    }
+
+    private void SquashMergeOnServer(string grove) => OnServer(server =>
+    {
+        Git(server, "merge", "-q", "--squash", "origin/" + grove);
+        Git(server, "commit", "-qm", "squash " + grove);
+        CommitFile(server, "later.txt", "later", "main moves on");
+    });
+
+    private async Task<JsonNode?> CandidateAsync(string grove, params string[] extra)
+        => (await PruneAsync(extra)).Json["candidates"]!.AsArray().FirstOrDefault(c => c?["grove"]?.ToString() == grove);
+
+    [TestMethod]
+    public async Task ABranchSquashMergedOnTheServerIsMergedAndAFreshBranchIsNot()
+    {
+        await AddRepos("repo-a");
+        await PushedGroveAsync("squashed");
+        await NewGrove("fresh-before");
+        SquashMergeOnServer("squashed");
+        await NewGrove("fresh-after");
+
+        CliResult dryRun = await PruneAsync();
+        CliResult apply = await PruneAsync("--apply", "--yes");
+
+        JsonNode candidate = dryRun.Json["candidates"]!.AsArray().Single()!;
+        Assert.AreEqual("squashed", candidate["grove"]!.ToString());
+        Assert.AreEqual("merged", candidate["reason"]!.ToString());
+        Assert.AreEqual("true", candidate["safe"]!.ToString());
+        Assert.IsFalse(Directory.Exists(GrovePath("squashed")), apply.Output);
+        Assert.IsTrue(Directory.Exists(TreePath("fresh-before", "repo-a")) && Directory.Exists(TreePath("fresh-after", "repo-a")), "a fresh grove was removed");
+    }
+
+    [TestMethod]
+    public async Task ABranchThatMergedMainInIsMergedOnceItIsSquashed()
+    {
+        await AddRepos("repo-a");
+        await PushedGroveAsync("updated");
+        string tree = TreePath("updated", "repo-a");
+        OnServer(server => CommitFile(server, "other.txt", "other", "main moves on"));
+        Git(tree, "merge", "-q", "--no-edit", "origin/main");
+        CommitFile(tree, "three.txt", "three", "third");
+        Git(tree, "push", "-q");
+        Assert.IsNull(await CandidateAsync("updated"));
+
+        SquashMergeOnServer("updated");
+
+        Assert.AreEqual("merged", (await CandidateAsync("updated"))?["reason"]?.ToString());
+    }
+
+    [TestMethod]
+    [DataRow("merge")]
+    [DataRow("rebase")]
+    public async Task ABranchMergedOnTheServerIsMergedWhileTheLocalMainIsBehind(string how)
+    {
+        await AddRepos("repo-a");
+        await PushedGroveAsync("landed");
+        OnServer(server =>
+        {
+            CommitFile(server, "other.txt", "other", "main moves on");
+            string[] merge = how == "merge" ? ["merge", "-q", "--no-ff", "origin/landed"] : ["cherry-pick", "origin/main..origin/landed"];
+            Git(server, merge);
+        });
+
+        Assert.AreEqual("merged", (await CandidateAsync("landed"))?["reason"]?.ToString());
+    }
+
+    [TestMethod]
+    public async Task LocalCommitsAfterASquashMergeAreUnsafe()
+    {
+        await AddRepos("repo-a");
+        await PushedGroveAsync("squashed");
+        SquashMergeOnServer("squashed");
+        string tree = TreePath("squashed", "repo-a");
+        CommitFile(tree, "extra.txt", "extra", "extra local commit");
+
+        Assert.AreEqual("unsafe", (await CandidateAsync("squashed"))?["reason"]?.ToString());
+        await PruneAsync("--apply", "--yes");
+        Assert.IsTrue(Directory.Exists(tree), "an unsafe tree was removed");
+
+        // With the branch gone from origin git reports nothing ahead, yet the commit is only here.
+        Git(tree, "push", "-q", "origin", "--delete", "squashed");
+        await PruneAsync("--apply", "--yes");
+        Assert.IsTrue(Directory.Exists(tree), "a tree with a commit that exists nowhere else was removed");
+    }
+
+    [TestMethod]
+    public async Task ABranchWithOnlySomeCommitsOnMainIsNotMerged()
+    {
+        await AddRepos("repo-a");
+        await NewGrove("partial");
+        string tree = TreePath("partial", "repo-a");
+        CommitFile(tree, "one.txt", "one", "first");
+        CommitFile(tree, "two.txt", "two", "second");
+        Git(tree, "push", "-q", "origin", "partial");
+        OnServer(server =>
+        {
+            CommitFile(server, "other.txt", "other", "main moves on");
+            Git(server, "cherry-pick", "origin/partial");
+        });
+        Git(SourcePath("repo-a"), "merge", "-q", "--ff-only", "origin/main");
+
+        Assert.IsNull(await CandidateAsync("partial"));
+        Assert.IsNull(await CandidateAsync("partial", "--force-local-commits"));
+    }
+
+    [TestMethod]
+    public async Task AnEarlierMergeOnMainDoesNotMakeANewBranchMerged()
+    {
+        await AddRepos("repo-a");
+        await MergeGroveAsync("earlier", "repo-a");
+        await NewGrove("later");
+        CommitFile(TreePath("later", "repo-a"), "one.txt", "one", "first");
+
+        Assert.IsNull(await CandidateAsync("later"));
+    }
+
+    [TestMethod]
+    public async Task ABranchWhoseCommitsCancelOutIsNotMerged()
+    {
+        await AddRepos("repo-a");
+        await PushedGroveAsync("cancelled");
+        string tree = TreePath("cancelled", "repo-a");
+        Git(tree, "revert", "--no-edit", "HEAD", "HEAD~1");
+        Git(tree, "push", "-q");
+        OnServer(server => Git(server, "commit", "-q", "--allow-empty", "-m", "run CI again"));
+
+        Assert.IsNull(await CandidateAsync("cancelled"));
+    }
 }

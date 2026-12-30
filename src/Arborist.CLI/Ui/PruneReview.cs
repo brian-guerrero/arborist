@@ -564,7 +564,8 @@ internal static class PruneReview
     {
         if (row.IsGrove)
         {
-            return row.Children.Count > 0
+            // A grove without a removable tree has nothing to tick, so it never looks ticked.
+            return row.Children.Any(c => !c.Locked)
                 && row.Children.Where(c => !c.Locked).All(c => c.Ticked);
         }
 
