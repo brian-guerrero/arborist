@@ -93,10 +93,11 @@ internal static class StatusCommands
         bool unknown = false;
         foreach (string repoName in grove.Repos)
         {
+            RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
             TreeInfo? info = null;
             try
             {
-                info = GitCli.ReadTreeInfo(ForestPaths.TreePath(document, config, grove, repoName));
+                info = GitCli.ReadTreeInfo(ForestPaths.TreePath(document, config, grove, repoName), repo?.DefaultBranch);
             }
             catch (ArbException)
             {

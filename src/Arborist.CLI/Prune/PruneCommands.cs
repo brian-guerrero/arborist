@@ -680,7 +680,14 @@ internal static class PruneCommands
             && tree.Branch.Length > 0
             && !tree.Branch.StartsWith("HEAD", StringComparison.Ordinal))
         {
-            GitResult branch = GitCli.RunToEnd(repoRoot, "branch", "-d", tree.Branch);
+            // Without an upstream, branch -d compares with whatever the source clone has checked
+            // out, so a branch that is merged into the default branch is deleted explicitly.
+            bool merged = repo is { DefaultBranch.Length: > 0 }
+                && (GitCli.IsAncestor(repoRoot, tree.Branch, repo.DefaultBranch)
+                    || GitCli.IsAncestor(repoRoot, tree.Branch, GitCli.ResolveStartPoint(repoRoot, repo.DefaultBranch)));
+            GitResult branch = merged
+                ? GitCli.DeleteBranch(repoRoot, tree.Branch)
+                : GitCli.RunToEnd(repoRoot, "branch", "-d", tree.Branch);
             if (branch.ExitCode != 0)
             {
                 warnings.Add($"Worktree {tree.Path} was removed, but branch {tree.Branch} was kept: {GitCli.ErrorLine(branch.StdErr)}");

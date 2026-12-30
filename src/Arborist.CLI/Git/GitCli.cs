@@ -297,8 +297,14 @@ internal static class GitCli
         return remoteBranch.ExitCode == 0 ? $"origin/{defaultBranch}" : defaultBranch;
     }
 
+    /// <summary>Adds a worktree on a new branch. --no-track, because git would otherwise make a
+    /// remote start point such as origin/main the new branch's upstream.</summary>
     public static GitResult WorktreeAdd(string repoRoot, string worktreePath, string branch, string startPoint)
-        => RunToEnd(repoRoot, "worktree", "add", "-b", branch, worktreePath, startPoint);
+        => RunToEnd(repoRoot, "worktree", "add", "--no-track", "-b", branch, worktreePath, startPoint);
+
+    /// <summary>Tells git where a worktree is after its folder was moved.</summary>
+    public static GitResult WorktreeRepair(string repoRoot, string worktreePath)
+        => RunToEnd(repoRoot, "worktree", "repair", worktreePath);
 
     public static GitResult WorktreeRemove(string repoRoot, string worktreePath)
         => RunToEnd(repoRoot, "worktree", "remove", worktreePath);
@@ -325,7 +331,11 @@ internal static class GitCli
         }
     }
 
-    /// <summary>Reads branch, ahead/behind, and dirty file count with local git only.</summary>
+    /// <summary>
+    /// Reads branch, ahead/behind, and dirty file count with local git only. Without an upstream
+    /// (or when it is gone), ahead counts the commits that are on neither the base branch nor any
+    /// remote branch, and behind compares with the base branch.
+    /// </summary>
     public static TreeInfo? ReadTreeInfo(string treePath, string? baseBranch = null)
     {
         if (!Directory.Exists(treePath))
@@ -352,7 +362,7 @@ internal static class GitCli
             int sep = rest.IndexOf("...", StringComparison.Ordinal);
             if (sep >= 0)
             {
-                hasUpstream = true;
+                hasUpstream = !rest.EndsWith("[gone]", StringComparison.Ordinal);
                 branch = rest[..sep];
                 int bracket = rest.IndexOf('[', sep);
                 if (bracket >= 0)
@@ -407,6 +417,17 @@ internal static class GitCli
                 {
                     ahead = right;
                     behind = left;
+                }
+            }
+
+            // Commits beyond the base may still be pushed: with a plain git push origin <branch>,
+            // or as part of a remote start point.
+            if (ahead > 0)
+            {
+                GitResult unpushed = Run(treePath, "rev-list", "--count", "HEAD", "--not", baseRef, "--remotes");
+                if (unpushed.ExitCode == 0 && int.TryParse(unpushed.StdOut, out int count))
+                {
+                    ahead = count;
                 }
             }
         }
