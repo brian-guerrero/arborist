@@ -131,7 +131,7 @@ Grove keys are flexible: letters, digits, `.`, `_`, `-` all work, and matching i
 | `arb doctor` | Check git version, providers, shell integration, skill freshness |
 | `arb skill install\|update\|uninstall` | Manage the bundled Claude skill (`--project` for the repo) |
 | `arb ext install\|link\|list\|enable\|disable\|remove\|trust` | Manage extensions |
-| `arb x <extension> <command>` | Run an extension command |
+| `arb x <extension> <command> [args...]` | Run an extension command; everything after `<command>` goes to it |
 
 Global options on every command: `--json`, `--quiet`, `--no-color`; commands that change disk state also accept `--dry-run`. Grove and repository arguments accept unique prefixes; an ambiguous match opens a picker on a TTY and fails with exit 2 otherwise. Commands never prompt when stdin is not a TTY.
 

@@ -292,7 +292,11 @@ internal static class ExtensionCommands
         return 0;
     }
 
-    /// <summary>AC-X6: runs an extension command from any directory, with the grove from --grove or the cwd.</summary>
+    /// <summary>
+    /// AC-X6: runs an extension command from any directory, with the grove from --grove or the cwd.
+    /// The command gets every argument after its name, owns stdio, and sets arb's exit code. arb's
+    /// own options go before the command name; only --grove is also read after it.
+    /// </summary>
     public static int Run(CliOptions options, ArboristConfig config)
     {
         string extensionId = options.Positionals.ElementAtOrDefault(1)
@@ -334,7 +338,7 @@ internal static class ExtensionCommands
                 "Run arb ext list to see its commands.",
                 7);
 
-        string? groveInput = options.Value("--grove");
+        string? groveInput = options.Value("--grove") ?? GroveArgument(options.ExtensionArguments);
         GroveEntry? grove = null;
         if (groveInput is not null)
         {
@@ -349,19 +353,37 @@ internal static class ExtensionCommands
             }
         }
 
-        ExtensionRunner.RunCommand(
-            entry.Record!,
-            entry.Manifest!,
-            command,
-            new ExtensionContext { Event = $"command.{commandName}", Document = document, Config = config, Grove = grove },
-            warnings);
-
         foreach (string warning in warnings)
         {
             OutputWriter.WriteMessage($"warning: {warning}", options.Quiet);
         }
 
-        return 0;
+        return ExtensionRunner.RunCommand(
+            entry.Record!,
+            command,
+            options.ExtensionArguments,
+            new ExtensionContext { Event = $"command.{commandName}", Document = document, Config = config, Grove = grove });
+    }
+
+    /// <summary>The --grove value among an extension command's arguments, which still reach the
+    /// command unchanged; after a "--" they are the command's alone.</summary>
+    private static string? GroveArgument(string[] arguments)
+    {
+        const string Option = "--grove";
+        for (int i = 0; i < arguments.Length && arguments[i] != "--"; i++)
+        {
+            if (arguments[i].StartsWith(Option + "=", StringComparison.Ordinal))
+            {
+                return arguments[i][(Option.Length + 1)..];
+            }
+
+            if (arguments[i] == Option)
+            {
+                return arguments.ElementAtOrDefault(i + 1);
+            }
+        }
+
+        return null;
     }
 
     private static int Toggle(CliOptions options, bool enabled)

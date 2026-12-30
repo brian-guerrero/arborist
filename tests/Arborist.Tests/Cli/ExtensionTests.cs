@@ -201,6 +201,109 @@ public sealed class ExtensionTests : ForestTest
         StringAssert.Contains(Events()[^1], "event=command.log ext=recorder grove=t1");
     }
 
+    /// <summary>An extension with one command, `new`, that runs the script.</summary>
+    private async Task InstallIssuesAsync(string script)
+    {
+        string directory = WriteExtension("issues", """
+            schema_version = 1
+            id = "issues"
+            name = "Issues"
+            version = "0.1.0"
+
+            [[commands]]
+            name = "new"
+            title = "Start a grove from an issue"
+            run = ["./new.sh", "fixed"]
+            """, "new.sh", "#!/usr/bin/env bash\n" + script + "\n");
+        CliResult installed = await RunCli("ext", "install", directory, "--yes");
+        Assert.AreEqual(0, installed.ExitCode, installed.Output);
+    }
+
+    [TestMethod]
+    public async Task XPassesEverythingAfterTheCommandThroughUntouched()
+    {
+        await InstallIssuesAsync("printf '[%s]' \"$@\"");
+
+        CliResult result = await RunCli(
+            "x", "issues", "new", "T-90", "--provider=jira", "--unknown", "two words", "", "--json", "--help", "-h", "--name", "--", "--grove", "none");
+
+        Assert.AreEqual(0, result.ExitCode, result.Output);
+        Assert.AreEqual("[fixed][T-90][--provider=jira][--unknown][two words][][--json][--help][-h][--name][--][--grove][none]", result.StdOut);
+        Assert.AreEqual(string.Empty, result.StdErr);
+    }
+
+    [TestMethod]
+    public async Task XReadsGroveOnEitherSideOfTheCommandAndTakesItsOwnOptionsBeforeIt()
+    {
+        await AddGroveAsync();
+        await InstallIssuesAsync("printf '%s' \"grove=$ARB_GROVE_KEY\"; printf '[%s]' \"$@\"");
+
+        Assert.AreEqual("grove=t1[fixed][T-90]", (await RunCli("--json", "x", "--grove", "t1", "issues", "new", "T-90")).StdOut);
+        Assert.AreEqual("grove=t1[fixed][T-90][--grove][t1]", (await RunCli("x", "issues", "new", "T-90", "--grove", "t1")).StdOut);
+        Assert.AreEqual("grove=t1[fixed][--grove=t1]", (await RunCli("x", "issues", "new", "--grove=t1")).StdOut);
+
+        CliResult missing = await RunCli("--json", "x", "issues", "nope");
+        Assert.AreEqual(7, missing.ExitCode);
+        Assert.AreEqual("ext-not-found", missing.Text("error.code"));
+    }
+
+    private async Task AddGroveAsync()
+    {
+        await RegisterAsync();
+        await NewGrove("t1");
+    }
+
+    [TestMethod]
+    public async Task XReturnsTheCommandsExitCodeAndAllItsOutput()
+    {
+        await InstallIssuesAsync("echo out1; echo out2; echo err1 >&2; echo err2 >&2; exit 42");
+
+        CliResult result = await RunCli("x", "issues", "new");
+
+        Assert.AreEqual(42, result.ExitCode);
+        Assert.AreEqual("out1\nout2\n", result.StdOut);
+        Assert.AreEqual("err1\nerr2\n", result.StdErr);
+    }
+
+    [TestMethod]
+    public async Task XReportsACommandThatCannotStart()
+    {
+        await InstallIssuesAsync("exit 0");
+        string script = Path.Combine(ArboristHome, "extensions", "issues", "new.sh");
+        await File.WriteAllTextAsync(script, "#!/no/such/interpreter\n");
+        await RunCli("ext", "trust", "issues");
+
+        CliResult result = await RunCli("--json", "x", "issues", "new");
+
+        Assert.AreEqual(1, result.ExitCode, result.Output);
+        Assert.AreEqual("ext-failed", result.Text("error.code"));
+    }
+
+    [TestMethod]
+    public async Task XGivesTheCommandTheTerminalAndCtrlC()
+    {
+        // The command handles Ctrl+C itself, so arb must neither die first nor lose its exit code.
+        await InstallIssuesAsync("""
+            [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo ALL-TTY
+            trap 'echo INTERRUPTED; exit 5' INT
+            read -r -p 'Title? ' title
+            echo "TITLE:$title"
+            read -r -p 'Wait? ' wait
+            """);
+        using TerminalSession terminal = OpenTerminal("trap : INT; arb x issues new; echo X-EXIT:$?");
+
+        await terminal.WaitFor("Title? ");
+        terminal.Type("hello\r");
+        await terminal.WaitFor("Wait? ");
+        terminal.Type("\u0003");
+        string output = await terminal.Finish();
+
+        StringAssert.Contains(output, "ALL-TTY");
+        StringAssert.Contains(output, "TITLE:hello");
+        StringAssert.Contains(output, "INTERRUPTED");
+        StringAssert.Contains(output, "X-EXIT:5");
+    }
+
     [TestMethod]
     public async Task ReadOnlyCommandsNeverRunExtensions()
     {
