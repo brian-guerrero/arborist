@@ -28,7 +28,6 @@ public sealed class GitFailureTests : ForestTest
         await NewGrove("fast");
         await NewGrove("slow");
         MergeGroveIntoMain("slow", "repo-a");
-        Git(TreePath("slow", "repo-a"), "branch", "--unset-upstream");
         SlowGit($"*'/slow/repo-a {command} '*");
 
         CliResult json = await RunCli("status", "--json", "--offline");

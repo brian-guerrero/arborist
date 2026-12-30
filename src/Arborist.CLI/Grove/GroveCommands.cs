@@ -352,6 +352,7 @@ internal static class GroveCommands
             }
 
             Directory.Move(oldPath, newPath);
+            RepairWorktrees(document, config, grove, warnings);
             warnings.Add($"Grove folder renamed to {newPath}. If an IDE has the old folder open, reopen it at the new path.");
             RegenerateWorkspace(oldPath, newPath, oldSlug, grove, config);
         }
@@ -461,6 +462,44 @@ internal static class GroveCommands
             catch (IOException)
             {
                 // Leave any remaining files for the user to inspect.
+            }
+        }
+    }
+
+    /// <summary>Points git at the trees of a grove whose folder moved. The folder has already
+    /// moved, so a failure is a warning and the retitle still completes.</summary>
+    private static void RepairWorktrees(ForestDocument document, ArboristConfig config, GroveEntry grove, List<string> warnings)
+    {
+        foreach (string repoName in grove.Repos)
+        {
+            string treePath = ForestPaths.TreePath(document, config, grove, repoName);
+            if (!Directory.Exists(treePath))
+            {
+                continue;
+            }
+
+            string? repoRoot = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase))?.Path;
+            string? error = null;
+            if (repoRoot is null || !Directory.Exists(repoRoot))
+            {
+                error = "its source repository is missing";
+            }
+            else
+            {
+                try
+                {
+                    GitResult repair = GitCli.WorktreeRepair(repoRoot, treePath);
+                    error = repair.ExitCode == 0 ? null : GitCli.ErrorLine(repair.StdErr);
+                }
+                catch (ArbException exception)
+                {
+                    error = exception.Message;
+                }
+            }
+
+            if (error is not null)
+            {
+                warnings.Add($"Git still has the old path of {treePath}: {error}. In the source repository, run: git worktree repair \"{treePath}\"");
             }
         }
     }
