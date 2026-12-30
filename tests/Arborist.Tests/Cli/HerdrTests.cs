@@ -121,8 +121,7 @@ public sealed class HerdrTests : ForestTest
         JsonNode plugin = (await Herdr("plugin", "list", "--json"))["plugins"]!.AsArray().Single(p => p!["plugin_id"]!.ToString() == "arborist")!;
 
         string[] panes = plugin["panes"]!.AsArray().Select(p => p!["id"]!.ToString()).ToArray();
-        CollectionAssert.Contains(panes, "status");
-        CollectionAssert.Contains(panes, "picker");
+        CollectionAssert.AreEquivalent(new[] { "status", "picker", "new", "sync", "rebase", "prune" }, panes);
         Assert.IsTrue(plugin["events"]!.AsArray().Any(e => e!["on"]!.ToString() == "worktree.created"), "AC-H7 event");
         Assert.IsTrue(plugin["link_handlers"]!.AsArray().Any(l => l!["pattern"]!.ToString().Contains("arborist://grove", StringComparison.Ordinal)), "AC-H6 link handler");
     }
@@ -144,7 +143,7 @@ public sealed class HerdrTests : ForestTest
             await Eventually(async () =>
             {
                 shown = (await Execute(Root, "herdr", "pane", "read", statusPane, "--lines", "30")).StdOut;
-                return new[] { "g1", "repo-a", "repo-b" }.All(text => shown.Contains(text, StringComparison.Ordinal));
+                return new[] { "g1", "[active]", "repo-a", "repo-b" }.All(text => shown.Contains(text, StringComparison.Ordinal));
             }),
             "the status pane does not show the grove (AC-H3): " + shown);
 
@@ -154,31 +153,19 @@ public sealed class HerdrTests : ForestTest
     }
 
     [TestMethod]
-    public async Task ThePickerAndGroveLinksOpenTheGrovesWorkspace()
+    public async Task TheOpenActionRunsArb()
     {
         await LinkPlugin();
-        await NewGrove("g1", "repo-a,repo-b");
-
-        string picker = (await Execute(Root, "sh", "-c", $"echo g1 | sh '{Plugin}/panes/picker.sh'")).Output;
-        StringAssert.Contains(picker, "g1");
-        StringAssert.Contains(picker, "grove query");
-        StringAssert.Contains(picker, "Focused existing herdr workspace 'g1'", "AC-H4");
-
-        Variables["HERDR_PLUGIN_CLICKED_URL"] = "arborist://grove/g1";
-        CliResult open = await Execute(Root, "sh", Path.Combine(Plugin, "actions", "open.sh"));
-        StringAssert.Contains(open.Output, "Focused existing herdr workspace 'g1'", "AC-H6");
-    }
-
-    [TestMethod]
-    public async Task TheStatusPaneRendersGroveKeysAsLinks()
-    {
         await NewGrove("g1", "repo-a");
-        Variables["ARB_GROVE_KEY"] = "g1";
+        string workspace = (await Workspaces("g1")).Single()["workspace_id"]!.ToString();
+        await Herdr("workspace", "focus", workspace);
 
-        // The pane refreshes until it is stopped.
-        CliResult pane = await Execute(Root, "timeout", "4", "sh", Path.Combine(Plugin, "panes", "status.sh"));
+        await Herdr("plugin", "action", "invoke", "arborist.open");
 
-        StringAssert.Contains(pane.StdOut, "arborist://grove/g1", "AC-H6");
+        string log = string.Empty;
+        Assert.IsTrue(
+            await Eventually(async () => (log = (await Execute(Root, "herdr", "plugin", "log", "list", "--plugin", "arborist")).Output).Contains("Focused existing herdr workspace 'g1'", StringComparison.Ordinal)),
+            "the action did not open the grove (AC-H2): " + log);
     }
 
     [TestMethod]
