@@ -419,7 +419,7 @@ internal static class ArbUi
         };
 
         ViewLayout layout = new();
-        root.Content(layout.Message(title, lines));
+        root.Content(layout.Message(title, () => lines));
 
         Run(root, layout, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
         if (cancelled)
@@ -433,6 +433,65 @@ internal static class ArbUi
         }
 
         return sawKey ? ConfirmResult.Back : ConfirmResult.Cancelled;
+    }
+
+    /// <summary>
+    /// Confirms a forced removal: only the typed name followed by Enter goes on (AC-P8). The
+    /// lines are shown below the prompt, so a small terminal cuts them off and not the prompt.
+    /// </summary>
+    internal static ConfirmResult ConfirmName(string title, string name, string[] lines, bool mouse)
+    {
+        State<bool> stop = new(false);
+        State<string> typed = new(string.Empty);
+        State<bool> wrong = new(false);
+        ConfirmResult result = ConfirmResult.Back;
+
+        ArbInputRoot root = new()
+        {
+            TakeFocus = true,
+            AutoFocus = true,
+            KeyHandler = e =>
+            {
+                e.Handled = true;
+                if (IsCtrlC(e))
+                {
+                    result = ConfirmResult.Cancelled;
+                    stop.Value = true;
+                }
+                else if (e.Key is TerminalKey.Escape)
+                {
+                    stop.Value = true;
+                }
+                else if (e.Key is TerminalKey.Enter)
+                {
+                    wrong.Value = typed.Value != name;
+                    if (!wrong.Value)
+                    {
+                        result = ConfirmResult.Confirmed;
+                        stop.Value = true;
+                    }
+                }
+                else if (e.Key is TerminalKey.Backspace)
+                {
+                    typed.Value = typed.Value.Length > 0 ? typed.Value[..^1] : string.Empty;
+                }
+                else if (e.Char is { } c && !char.IsControl(c))
+                {
+                    typed.Value += c;
+                }
+            },
+        };
+
+        ViewLayout layout = new();
+        root.Content(layout.Message(title, () =>
+        [
+            $"Type {name} and press Enter to remove. Esc goes back.",
+            $"> {typed.Value}_{(wrong.Value ? $"   (this is not {name})" : string.Empty)}",
+            .. lines,
+        ]));
+
+        Run(root, layout, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
+        return result;
     }
 
     private static string RepoLabel(RepoEntry repo)

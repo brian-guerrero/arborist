@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 
 using Arborist.CLI.Cli;
 using Arborist.CLI.Config;
+using Arborist.CLI.Errors;
 using Arborist.CLI.Prune;
 using XenoAtom.Terminal;
 using XenoAtom.Terminal.UI;
@@ -41,7 +42,7 @@ internal sealed class PruneRow
     /// <summary>Tree rows: the tick state. Grove rows derive theirs from their children.</summary>
     public bool Ticked { get; set; }
 
-    public bool Locked => Tree?.Locked ?? false;
+    public bool Locked => Tree is { Locked: true, Forced: false };
 
     /// <summary>The label, by priority: a narrow terminal drops the path, then the slug, then
     /// trims the branch. Counts and LOCKED always stay.</summary>
@@ -59,7 +60,7 @@ internal sealed class PruneRow
                 new(tree.DirtyFiles > 0 ? $" ●{tree.DirtyFiles}" : string.Empty, Color: "yellow"),
                 new(tree.Reason.Length > 0 ? $"  [{tree.Reason}]" : string.Empty, Fit.DropLast),
                 new(tree.Unknown ? "  unknown" : string.Empty, Color: "yellow"),
-                new(tree.Locked ? "  LOCKED" : string.Empty, Color: "red"),
+                new(tree.Forced ? "  FORCED" : tree.Locked ? "  LOCKED" : string.Empty, Color: "red"),
                 new($"  {tree.Path}", Fit.DropFirst),
             ];
         }
@@ -84,8 +85,8 @@ internal sealed class PruneRow
 
 /// <summary>
 /// The prune review (AC-Q8): every grove and every tree in the forest, tickable individually or
-/// grove by grove. Dirty and unpushed trees are listed but locked, with the reason and the unlock
-/// hint shown for the selected row. The view opens at once and evaluates the trees in the
+/// grove by grove. Dirty and unpushed trees are listed but locked until f forces them (AC-P8),
+/// with the reason and the unlock hint shown for the selected row. The view opens at once and evaluates the trees in the
 /// background; nothing can be ticked or accepted until every check has finished. Removal always needs the typed confirmation; a double-click
 /// only reaches the confirm step. Returns the approved tree paths, or null when cancelled.
 ///
@@ -100,6 +101,7 @@ internal static class PruneReview
     public static HashSet<string>? Show(
         Func<Action<int, int>, List<PruneGroveModel>> load,
         bool dryRun,
+        bool keepBranch,
         CliOptions options,
         ArboristConfig config)
     {
@@ -244,7 +246,7 @@ internal static class PruneReview
                 }
 
                 PruneRow row = rows[index];
-                if (row.Tree is { Locked: true } tree)
+                if (row is { Locked: true, Tree: { } tree })
                 {
                     layout.Warn($"{tree.Grove}/{tree.Repo} is locked: {tree.LockWhy}\n{tree.UnlockHint}");
                     return;
@@ -261,6 +263,36 @@ internal static class PruneReview
                 if (next > 0 && next < rows.Count)
                 {
                     list.SelectedIndex = next;
+                }
+            }
+
+            // f forces the one selected tree; f again takes that back.
+            void ForceAt(int index)
+            {
+                if ((uint)index >= (uint)rows.Count)
+                {
+                    return;
+                }
+
+                PruneRow row = rows[index];
+                if (row.Tree is not { } tree)
+                {
+                    layout.Warn("f forces one tree at a time. Select a locked tree first.");
+                }
+                else if (tree.Unknown)
+                {
+                    layout.Warn($"{tree.Grove}/{tree.Repo} cannot be forced: it {tree.LockWhy}\n{tree.UnlockHint}");
+                }
+                else if (!tree.Locked)
+                {
+                    layout.Warn($"{tree.Grove}/{tree.Repo} is not locked. Space ticks it.");
+                }
+                else
+                {
+                    tree.Forced = !tree.Forced;
+                    row.Ticked = tree.Forced;
+                    Sync(row);
+                    Sync(row.GroveRow!);
                 }
             }
 
@@ -337,6 +369,11 @@ internal static class PruneReview
                     else if (e.Char is 'g' or 'G')
                     {
                         ToggleGroveAt(list.SelectedIndex);
+                        e.Handled = true;
+                    }
+                    else if (e.Char is 'f' or 'F')
+                    {
+                        ForceAt(list.SelectedIndex);
                         e.Handled = true;
                     }
                     else if (e.Key is TerminalKey.Enter || e.Char is 'a' or 'A')
@@ -451,7 +488,7 @@ internal static class PruneReview
                         .. layout.Roomy ? ViewLayout.Wrap(SummaryLine(rows), layout.Width) : [],
                         .. layout.Keys(
                             ["Space ticks", "Enter continues", "Esc cancels"],
-                            ["clicking the box also ticks", "g ticks a grove", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"]),
+                            ["f forces a locked tree", "clicking the box also ticks", "g ticks a grove", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"]),
                     ]));
 
             TerminalLoopResult Update()
@@ -523,6 +560,24 @@ internal static class PruneReview
             int fully = byGrove.Count(g => g.Ticked == g.Total);
             int partially = byGrove.Count - fully;
 
+            // AC-P8: forced trees are confirmed grove by grove, by typing the grove's name.
+            List<PruneTreeModel> forced = [.. tickedRows.Select(r => r.Tree!).Where(t => t.Forced)];
+            if (!dryRun && forced.Count > 0)
+            {
+                ArbUi.ConfirmResult named = ConfirmForced(forced, ticked, keepBranch, mouse, layout);
+                if (named == ArbUi.ConfirmResult.Cancelled)
+                {
+                    return null;
+                }
+
+                if (named == ArbUi.ConfirmResult.Confirmed)
+                {
+                    return [.. tickedRows.Select(r => r.Tree!.Path)];
+                }
+
+                continue;
+            }
+
             // Confirm step: only a typed 'y' proceeds; any other key goes back to the review.
             string title = dryRun ? "Show removal plan" : "Confirm removal";
             string[] lines =
@@ -548,6 +603,75 @@ internal static class PruneReview
 
             // Back: return to the review with the ticks kept.
         }
+    }
+
+    /// <summary>Shows what each forced grove would lose and asks for its name. All of them must
+    /// be confirmed before anything is removed.</summary>
+    private static ArbUi.ConfirmResult ConfirmForced(List<PruneTreeModel> forced, int ticked, bool keepBranch, bool mouse, ViewLayout layout)
+    {
+        foreach (PruneTreeModel tree in forced)
+        {
+            try
+            {
+                tree.AtRisk = ForcedRemoval.Read(tree.Path, keepBranch);
+            }
+            catch (Exception error) when (error is ArbException or System.ComponentModel.Win32Exception or DirectoryNotFoundException)
+            {
+                layout.Warn($"{tree.Grove}/{tree.Repo} cannot be forced now, because arb could not read what would be lost: {error.Message}");
+                return ArbUi.ConfirmResult.Back;
+            }
+        }
+
+        List<IGrouping<string, PruneTreeModel>> groves = [.. forced.GroupBy(t => t.Grove)];
+        for (int i = 0; i < groves.Count; i++)
+        {
+            string step = groves.Count > 1 ? $" ({i + 1} of {groves.Count})" : string.Empty;
+            string[] lines =
+            [
+                .. groves[i].SelectMany(Losses),
+                $"In all, {ticked} ticked tree(s) go. arb undo brings these files and commits back until the next prune. Files that git ignores cannot be restored.",
+            ];
+            ArbUi.ConfirmResult result = ArbUi.ConfirmName($"Force removal{step}", groves[i].Key, lines, mouse);
+            if (result != ArbUi.ConfirmResult.Confirmed)
+            {
+                return result;
+            }
+        }
+
+        return ArbUi.ConfirmResult.Confirmed;
+    }
+
+    private static IEnumerable<string> Losses(PruneTreeModel tree)
+    {
+        WorkAtRisk risk = tree.AtRisk!;
+        if (risk.Files.Length > 0)
+        {
+            yield return $"{tree.Repo} loses {risk.Files.Length} uncommitted file(s): {Some(risk.Files.Select(FileLabel))}";
+        }
+
+        if (risk.Commits.Length > 0)
+        {
+            yield return $"{tree.Repo} loses {risk.Commits.Length} commit(s): {Some(risk.Commits)}";
+        }
+
+        if (risk.Files.Length == 0 && risk.Commits.Length == 0)
+        {
+            yield return $"{tree.Repo}: its commits are also on another branch, so none are lost.";
+        }
+    }
+
+    private static string Some(IEnumerable<string> items)
+    {
+        const int Shown = 5;
+        List<string> all = [.. items];
+        return string.Join(", ", all.Take(Shown)) + (all.Count > Shown ? $", and {all.Count - Shown} more" : string.Empty);
+    }
+
+    private static string FileLabel(string statusLine)
+    {
+        string code = statusLine[..2];
+        string what = code == "??" ? "new" : code.Contains('D') ? "deleted" : "changed";
+        return $"{statusLine[3..]} ({what})";
     }
 
     /// <summary>True when the click landed on the row's checkbox glyph (the marker and check
@@ -634,7 +758,9 @@ internal static class PruneReview
         PruneRow row = rows[selectedIndex];
         if (row.Tree is { } tree)
         {
-            return tree.Locked
+            return tree.Forced
+                ? $"{tree.Grove}/{tree.Repo}: forced, {tree.LockWhy} — f locks it again"
+                : tree.Locked
                 ? $"{tree.Grove}/{tree.Repo}: {tree.LockWhy} — {tree.UnlockHint}"
                 : $"{tree.Grove}/{tree.Repo}: {tree.Path}";
         }

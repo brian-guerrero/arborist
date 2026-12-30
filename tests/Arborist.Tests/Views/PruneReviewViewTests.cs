@@ -205,6 +205,163 @@ public sealed class PruneReviewViewTests : ForestTest
         Assert.IsTrue(Directory.Exists(TreePath("manual", "repo-a")), "an unticked tree was removed");
     }
 
+    /// <summary>Waits for the confirmation of a forced grove, then types a name.</summary>
+    private static Action<ViewDriver> TypeName(string grove, string typed, Action<ViewDriver>? look = null) => view =>
+    {
+        view.WaitFor($"Type {grove} and press Enter");
+        view.Settle();
+        look?.Invoke(view);
+        view.Type(typed);
+        view.Key(TerminalKey.Enter);
+    };
+
+    [TestMethod]
+    public async Task FForcesALockedTreeAndUndoRestoresItsFilesAndCommits()
+    {
+        await NewGrove("locked", "repo-b");
+        string tree = TreePath("locked", "repo-b");
+        CommitFile(tree, "done.txt", "done", "unpushed work");
+        string head = Git(tree, "rev-parse", "HEAD");
+        File.WriteAllText(Path.Combine(tree, "README.md"), "edited");
+        Directory.CreateDirectory(Path.Combine(tree, "new dir"));
+        File.WriteAllText(Path.Combine(tree, "new dir", "wip.txt"), "wip");
+        File.Delete(Path.Combine(tree, "done.txt"));
+        string status = Git(tree, "status", "--porcelain");
+
+        CliResult result = RunView(["prune", "--apply"], [
+            Review(view =>
+            {
+                view.Shows("press f to force it");
+                view.Type("f");
+                view.Settle();
+                view.Shows("FORCED");
+                view.Shows("1 tree(s) ticked");
+            }),
+            TypeName("locked", "locked", view =>
+            {
+                view.Shows("3 uncommitted file(s)");
+                view.Shows("README.md (changed)");
+                view.Shows("unpushed work");
+                view.Shows("cannot be restored");
+            }),
+        ]);
+
+        Assert.AreEqual(0, result.ExitCode, result.Output);
+        Assert.IsFalse(Directory.Exists(GrovePath("locked")), result.Output);
+        Assert.AreEqual(string.Empty, Git(SourcePath("repo-b"), "branch", "--list", "locked"));
+        StringAssert.Contains(result.Output, "arb undo");
+
+        CliResult undo = await RunCli("undo", "--json");
+
+        Assert.AreEqual(0, undo.ExitCode, undo.Output);
+        Assert.AreEqual(0, undo.Json["warnings"]!.AsArray().Count, undo.StdOut);
+        Assert.AreEqual(head, Git(tree, "rev-parse", "HEAD"));
+        Assert.AreEqual("locked", Git(tree, "branch", "--show-current").Trim());
+        Assert.AreEqual(status, Git(tree, "status", "--porcelain"));
+        Assert.AreEqual("edited", File.ReadAllText(Path.Combine(tree, "README.md")));
+        Assert.AreEqual("wip", File.ReadAllText(Path.Combine(tree, "new dir", "wip.txt")));
+        Assert.AreEqual(string.Empty, Git(SourcePath("repo-b"), "for-each-ref", "refs/arb"));
+    }
+
+    [TestMethod]
+    public async Task AForcedRemovalNeedsTheGroveNameAndEscGoesBack()
+    {
+        await DirtyGrove("locked");
+
+        CliResult result = RunView(
+            ["prune", "--apply"],
+            Review(view => view.Type("f")),
+            view =>
+            {
+                TypeName("locked", "y")(view);
+                view.Settle();
+                view.Shows("this is not locked");
+                view.Shows("Force removal");
+                view.Resize(30, 6);
+                view.Settle();
+                view.Shows("Type locked and press Enter");
+                view.Shows("enlarge the window");
+                view.Key(TerminalKey.Escape);
+            },
+            view =>
+            {
+                Ready(view);
+                view.Shows("FORCED");
+                view.Type("f");
+                view.Settle();
+                view.Shows("LOCKED");
+                view.Shows("0 tree(s) ticked");
+                view.Key(TerminalKey.Escape);
+            });
+
+        StringAssert.Contains(result.Output, "Prune cancelled");
+        Assert.IsTrue(Directory.Exists(TreePath("locked", "repo-b")));
+        Assert.AreEqual(string.Empty, Git(SourcePath("repo-b"), "for-each-ref", "refs/arb"));
+    }
+
+    [TestMethod]
+    public async Task EveryGroveWithAForcedTreeIsConfirmedByName()
+    {
+        await DirtyGrove("first");
+        await DirtyGrove("second");
+
+        // Rows: 0 first, 1 first/repo-b (selected), 2 second, 3 second/repo-b.
+        CliResult result = RunView(["prune", "--apply"], [
+            Review(view =>
+            {
+                view.Type("f");
+                view.Key(TerminalKey.Down, 2);
+                view.Type("f");
+            }),
+            TypeName("first", "first", view => view.Shows("1 of 2")),
+            TypeName("second", "second"),
+        ]);
+
+        Assert.IsFalse(Directory.Exists(GrovePath("first")) || Directory.Exists(GrovePath("second")), result.Output);
+    }
+
+    [TestMethod]
+    public async Task AForcedTreeThatChangedAfterTheConfirmationIsSkipped()
+    {
+        await DirtyGrove("locked");
+        string late = Path.Combine(TreePath("locked", "repo-b"), "late.txt");
+
+        CliResult result = RunView(["prune", "--apply"], [
+            Review(view => view.Type("f")),
+            TypeName("locked", "locked", _ => File.WriteAllText(late, "late")),
+        ]);
+
+        StringAssert.Contains(result.Output, "changed after you confirmed");
+        Assert.IsTrue(File.Exists(late), result.Output);
+    }
+
+    [TestMethod]
+    public async Task AForcedTreeWhoseWorkCannotBeSavedStays()
+    {
+        await NewGrove("locked", "repo-b");
+        string nested = Path.Combine(TreePath("locked", "repo-b"), "nested");
+        Git(SourcePath("repo-b"), "clone", "-q", SourcePath("repo-a"), nested);
+
+        CliResult result = RunView(["prune", "--apply"], [
+            Review(view => view.Type("f")),
+            TypeName("locked", "locked"),
+        ]);
+
+        StringAssert.Contains(result.Output, "another git repository");
+        Assert.IsTrue(File.Exists(Path.Combine(nested, "README.md")), result.Output);
+    }
+
+    [TestMethod]
+    public async Task ForcingInADryRunOnlyShowsThePlan()
+    {
+        await DirtyGrove("locked");
+
+        CliResult result = RunView(["prune"], [Review(view => view.Type("f")), Confirm("y")]);
+
+        StringAssert.Contains(result.Output, "forced, has 1 uncommitted file(s)");
+        Assert.IsTrue(Directory.Exists(TreePath("locked", "repo-b")));
+    }
+
     [TestMethod]
     public async Task ForceLocalCommitsUnlocksAMergedBranchWithLocalCommits()
     {
@@ -329,6 +486,10 @@ public sealed class PruneReviewViewTests : ForestTest
             view.Type(" ");
             view.Settle();
             view.Shows("is locked");
+            view.Key(TerminalKey.Enter);
+            view.Type("f");
+            view.Settle();
+            view.Shows("cannot be forced");
             view.Key(TerminalKey.Enter);
             view.Settle();
             view.Shows("0 tree(s) ticked");
