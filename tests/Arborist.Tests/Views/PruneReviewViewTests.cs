@@ -35,12 +35,12 @@ public sealed class PruneReviewViewTests : ForestTest
     private static void Ready(ViewDriver view)
         => view.WaitFor(text => text.Contains("tree(s) ticked", StringComparison.Ordinal) && !text.Contains("Checking trees", StringComparison.Ordinal), "the review never became ready");
 
-    /// <summary>Types the keys in the review, then accepts with `a`, which opens the confirmation.</summary>
+    /// <summary>Types the keys in the review, then submits with Enter, which opens the confirmation.</summary>
     private static Action<ViewDriver> Review(Action<ViewDriver> keys) => view =>
     {
         Ready(view);
         keys(view);
-        view.Type("a");
+        view.Key(TerminalKey.Enter);
     };
 
     private static Action<ViewDriver> Confirm(string key) => view =>
@@ -74,7 +74,7 @@ public sealed class PruneReviewViewTests : ForestTest
             {
                 view.WaitFor("Prune review (dry run)");
                 view.WaitFor("0/2 ticked");
-                view.Type("a");
+                view.Key(TerminalKey.Enter);
             },
             Confirm("y"),
         ]);
@@ -146,6 +146,31 @@ public sealed class PruneReviewViewTests : ForestTest
     }
 
     [TestMethod]
+    public async Task SpaceMovesToTheNextTreeAndPastATickedGroveToTheNextGrove()
+    {
+        await NewGrove("one", "repo-a,repo-b");
+        await NewGrove("two", "repo-a,repo-b");
+
+        // Rows: 0 one, 1 one/repo-a (selected), 2 one/repo-b, 3 two, 4 two/repo-a, 5 two/repo-b.
+        RunView(["prune"], view =>
+        {
+            Ready(view);
+            view.Type("  ");
+            view.Settle();
+            view.Shows("2 tree(s) ticked");
+            view.Key(TerminalKey.Home);
+            view.Type(" ");
+            view.Settle();
+            view.Shows("0 tree(s) ticked");
+            view.Type(" ");
+            view.Settle();
+            view.Shows("[2/2 ticked]");
+            view.Shows("2 tree(s) ticked");
+            view.Key(TerminalKey.Escape);
+        });
+    }
+
+    [TestMethod]
     public async Task ADirtyTreeIsLockedAndCannotBeTicked()
     {
         await NewGrove("manual", "repo-a");
@@ -156,13 +181,21 @@ public sealed class PruneReviewViewTests : ForestTest
         {
             Ready(view);
             view.Key(TerminalKey.Down, 2);
-            view.Type(" ");
             view.Shows("LOCKED");
-            view.Shows("uncommitted");
-            view.Shows("0 tree(s) ticked");
-            view.Type("a");
+            view.Type(" ");
             view.Settle();
-            Assert.IsFalse(view.Closed, "a must not go on to the confirmation with nothing ticked");
+            view.Shows("locked/repo-b is locked");
+            view.Shows("uncommitted");
+            view.Key(TerminalKey.Escape);
+            view.Settle();
+            Assert.IsFalse(view.Closed, "Esc closes the warning first, not the review");
+            view.Hides("Enter closes");
+            view.Shows("0 tree(s) ticked");
+            view.Key(TerminalKey.Enter);
+            view.Settle();
+            Assert.IsFalse(view.Closed, "Enter must not go on to the confirmation with nothing ticked");
+            view.Shows("Nothing is ticked");
+            view.Key(TerminalKey.Enter);
             view.Key(TerminalKey.Escape);
         });
 
@@ -294,6 +327,10 @@ public sealed class PruneReviewViewTests : ForestTest
             view.Shows("LOCKED");
             view.Shows("timed out");
             view.Type(" ");
+            view.Settle();
+            view.Shows("is locked");
+            view.Key(TerminalKey.Enter);
+            view.Settle();
             view.Shows("0 tree(s) ticked");
             view.Key(TerminalKey.Escape);
         });

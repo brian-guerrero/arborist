@@ -161,4 +161,30 @@ public sealed class DashboardViewTests : ForestTest
 
         Assert.AreEqual(0, result.ExitCode);
     }
+
+    [TestMethod]
+    public async Task AnActionThatEndsWithAWarningOpensAPopup()
+    {
+        await NewGrove("g1");
+        Directory.Move(Path.Combine(Root, "remotes"), Path.Combine(Root, "remotes-gone"));
+
+        CliResult result = RunView(["status"], view =>
+        {
+            view.WaitFor("repo-a");
+            view.Type("s");
+            view.WaitFor("Could not fetch");
+            view.Shows("Enter closes");
+            view.Type("q");
+            view.Settle();
+            Assert.IsFalse(view.Closed, "keys must not reach the view under the popup");
+            view.Resize(38, 9);
+            view.Shows("Enter closes");
+            view.Key(TerminalKey.Enter);
+            view.Settle();
+            view.Hides("Enter closes");
+            view.Type("q");
+        });
+
+        Assert.AreEqual(0, result.ExitCode, result.Output);
+    }
 }

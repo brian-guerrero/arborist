@@ -52,6 +52,7 @@ internal sealed class ViewLayout
     private readonly State<int> _rows = new(24);
     private readonly State<int> _version = new(0);
     private readonly State<bool> _allKeys = new(false);
+    private readonly State<string?> _popup = new(null);
 
     private ScrollModel? _scroll;
     private Func<int>? _selected;
@@ -106,6 +107,14 @@ internal sealed class ViewLayout
     /// <summary>Re-renders text and rows after a plain (non-State) model changed.</summary>
     public void Changed() => _version.Value++;
 
+    public bool PopupOpen => _popup.Value is not null;
+
+    /// <summary>Shows a warning over the view until a key or click closes it (AC-Q12). The
+    /// view's <see cref="ArbUi.ArbInputRoot"/> keeps every key from the view meanwhile.</summary>
+    public void Warn(string text) => _popup.Value = text;
+
+    public void ClosePopup() => _popup.Value = null;
+
     public void ToggleAllKeys() => _allKeys.Value = !_allKeys.Value;
 
     /// <summary>
@@ -143,7 +152,7 @@ internal sealed class ViewLayout
             list,
             Text(FooterLines))
             .Spacing(() => Roomy ? 1 : 0);
-        return Border(title, body);
+        return new ZStack(Border(title, body), Popup());
     }
 
     /// <summary>A framed text-only view (the confirm step), wrapped to the terminal width.</summary>
@@ -155,6 +164,24 @@ internal sealed class ViewLayout
                     ? [string.Empty, .. Wrap(p, Width)]
                     : Wrap(p, Width))
                 .ToList()));
+
+    private Visual Popup()
+    {
+        // Every line is padded, so the view underneath does not show through.
+        List<string> Lines()
+        {
+            int width = Math.Max(1, Math.Min(Width - 4, 72));
+            List<string> lines = [.. (_popup.Value ?? string.Empty).Split('\n').SelectMany(l => Wrap(l, width))];
+            lines = [.. Limit(lines, Math.Max(1, _rows.Value - 5)), string.Empty, "Enter closes"];
+            int widest = lines.Max(CellWidth);
+            return [.. lines.Select(l => $" {l}{new string(' ', widest - CellWidth(l))} ")];
+        }
+
+        return new Group("Warning", Text(Lines))
+            .HorizontalAlignment(Align.Center)
+            .VerticalAlignment(Align.Center)
+            .IsVisible(() => PopupOpen);
+    }
 
     /// <summary>One text block per line: a single block would reflow the line breaks away.</summary>
     private static ComputedVisual Text(Func<List<string>> lines)
@@ -246,6 +273,23 @@ internal sealed class ViewLayout
             null,
             null,
             null);
+
+    /// <summary>Where a navigation key takes the selection, or null for any other key.</summary>
+    public static int? Move(TerminalKey key, int index, int count, ScrollModel scroll)
+    {
+        int page = Math.Max(1, scroll.ViewportHeight);
+        int? target = key switch
+        {
+            TerminalKey.Up => index - 1,
+            TerminalKey.Down => index + 1,
+            TerminalKey.PageUp => index - page,
+            TerminalKey.PageDown => index + page,
+            TerminalKey.Home => 0,
+            TerminalKey.End => count - 1,
+            _ => null,
+        };
+        return target is int row && count > 0 ? Math.Clamp(row, 0, count - 1) : null;
+    }
 
     /// <summary>The list row under a screen coordinate, or null when the point is outside it.</summary>
     public static int? RowAt(Visual list, ScrollModel scroll, int count, int x, int y)

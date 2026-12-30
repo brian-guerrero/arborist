@@ -36,7 +36,8 @@ internal sealed class WorkspaceExtensions
 [JsonSerializable(typeof(WorkspaceDocument))]
 internal partial class OpenJsonContext : JsonSerializerContext;
 
-internal sealed record OpenResult(string Message, List<string> Warnings);
+/// <summary>Problems are the warnings that say something went wrong; the others are notes.</summary>
+internal sealed record OpenResult(string Message, List<string> Warnings, List<string> Problems);
 
 internal static class OpenCommands
 {
@@ -111,6 +112,8 @@ internal static class OpenCommands
             warnings.Add($"Generated workspace file at {workspacePath}.");
         }
 
+        int notes = warnings.Count;
+
         // AC-O3/AC-H5: --herdr focuses the grove's workspace or creates it (one pane per tree
         // plus the status pane). The IDE only launches when herdr could not do it (AC-H8).
         // A dry run generates files only and never talks to herdr.
@@ -145,7 +148,7 @@ internal static class OpenCommands
                 warnings);
         }
 
-        return new OpenResult($"Opened grove {grove.Name}.", warnings);
+        return new OpenResult($"Opened grove {grove.Name}.", warnings, warnings[notes..]);
     }
 
     /// <summary>Editor commands looked for when [open] ide is unset, in order of preference.</summary>

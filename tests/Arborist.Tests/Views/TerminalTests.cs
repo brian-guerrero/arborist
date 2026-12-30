@@ -59,7 +59,7 @@ public sealed class TerminalTests : ForestTest
         MergeGroveIntoMain("g1", "repo-a");
         using TerminalSession terminal = Open("arb prune --apply");
         await terminal.WaitFor("1 tree(s) ticked");
-        terminal.Type("a");
+        terminal.Type("\r");
         await terminal.WaitFor("Type y to");
         Assert.IsTrue(Directory.Exists(GrovePath("g1")), "removed before the y");
         terminal.Type("y");
