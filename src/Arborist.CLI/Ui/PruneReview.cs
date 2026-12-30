@@ -234,8 +234,54 @@ internal static class PruneReview
             int lastX = -1;
             int lastY = -1;
 
+            // Space ticks and goes on to the next choice: past a grove row that is the next grove,
+            // because the row already ticked its trees.
+            void TickAndMoveOn(int index)
+            {
+                if ((uint)index >= (uint)rows.Count)
+                {
+                    return;
+                }
+
+                PruneRow row = rows[index];
+                if (row.Tree is { Locked: true } tree)
+                {
+                    layout.Warn($"{tree.Grove}/{tree.Repo} is locked: {tree.LockWhy}\n{tree.UnlockHint}");
+                    return;
+                }
+
+                if (row.IsGrove && row.Children.All(c => c.Locked))
+                {
+                    layout.Warn($"Nothing in {row.GroveName} can be removed. Select one of its trees to see why.");
+                    return;
+                }
+
+                ToggleAt(index);
+                int next = row.IsGrove ? rows.FindIndex(index + 1, r => r.IsGrove) : index + 1;
+                if (next > 0 && next < rows.Count)
+                {
+                    list.SelectedIndex = next;
+                }
+            }
+
+            void Submit()
+            {
+                if (loading)
+                {
+                    return;
+                }
+
+                accepted = TickedCount() > 0;
+                stop.Value = accepted;
+                if (!accepted)
+                {
+                    layout.Warn("Nothing is ticked, so there is nothing to remove. Space ticks the selected row.");
+                }
+            }
+
             ArbUi.ArbInputRoot root = new()
             {
+                Layout = layout,
                 TakeFocus = true,
                 AutoFocus = true,
                 KeyHandler = e =>
@@ -283,9 +329,9 @@ internal static class PruneReview
                     }
 
                     // The VT decoder reports a typed space as plain text, not TerminalKey.Space.
-                    if (e.Char == ' ' || e.Key is TerminalKey.Space or TerminalKey.Enter)
+                    if (e.Char == ' ' || e.Key is TerminalKey.Space)
                     {
-                        ToggleAt(list.SelectedIndex);
+                        TickAndMoveOn(list.SelectedIndex);
                         e.Handled = true;
                     }
                     else if (e.Char is 'g' or 'G')
@@ -293,10 +339,10 @@ internal static class PruneReview
                         ToggleGroveAt(list.SelectedIndex);
                         e.Handled = true;
                     }
-                    else if (e.Char is 'a' or 'A' && TickedCount() > 0)
+                    else if (e.Key is TerminalKey.Enter || e.Char is 'a' or 'A')
                     {
-                        accepted = true;
-                        stop.Value = true;
+                        Submit();
+                        e.Handled = true;
                     }
                     else if (e.Key is TerminalKey.Up)
                     {
@@ -404,8 +450,8 @@ internal static class PruneReview
                             keepEnd: (uint)list.SelectedIndex < (uint)rows.Count && rows[list.SelectedIndex].Tree is not { Locked: true }),
                         .. layout.Roomy ? ViewLayout.Wrap(SummaryLine(rows), layout.Width) : [],
                         .. layout.Keys(
-                            ["Space ticks", "a review", "Esc cancels"],
-                            ["Enter or the box also ticks", "g ticks a grove", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"]),
+                            ["Space ticks", "Enter continues", "Esc cancels"],
+                            ["clicking the box also ticks", "g ticks a grove", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"]),
                     ]));
 
             TerminalLoopResult Update()

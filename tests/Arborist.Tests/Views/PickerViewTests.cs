@@ -158,7 +158,12 @@ public sealed class PickerViewTests : ForestTest
         CliResult result = RunView(["new", "g3"], view =>
         {
             view.WaitFor("Select repositories");
-            view.Type(" a");
+            view.Key(TerminalKey.Enter);
+            view.Settle();
+            view.Shows("No repository is ticked");
+            view.Key(TerminalKey.Enter);
+            view.Type(" ");
+            view.Key(TerminalKey.Enter);
         });
 
         Assert.AreEqual(0, result.ExitCode, result.Output);

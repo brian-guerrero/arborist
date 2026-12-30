@@ -32,6 +32,9 @@ internal static class ArbUi
         public Action<PointerEventArgs>? PointerPressedHandler;
         private bool _takeFocus;
 
+        /// <summary>The view's layout, whose popup takes all input while it is open.</summary>
+        public ViewLayout? Layout { get; init; }
+
         /// <summary>When true, the root is focusable and receives every key itself.</summary>
         public bool TakeFocus
         {
@@ -45,7 +48,16 @@ internal static class ArbUi
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
-            if (!e.Handled)
+            if (!e.Handled && Layout is { PopupOpen: true } layout && !IsCtrlC(e))
+            {
+                if (e.Key is TerminalKey.Enter or TerminalKey.Escape or TerminalKey.Space || e.Char == ' ')
+                {
+                    layout.ClosePopup();
+                }
+
+                e.Handled = true;
+            }
+            else if (!e.Handled)
             {
                 KeyHandler?.Invoke(e);
             }
@@ -55,6 +67,13 @@ internal static class ArbUi
 
         protected override void OnPointerPressed(PointerEventArgs e)
         {
+            if (Layout is { PopupOpen: true } layout)
+            {
+                layout.ClosePopup();
+                e.Handled = true;
+                return;
+            }
+
             PointerPressedHandler?.Invoke(e);
             base.OnPointerPressed(e);
         }
@@ -218,8 +237,9 @@ internal static class ArbUi
     }
 
     /// <summary>
-    /// The new-grove repo selection: a tick list. Click or Space ticks, Ctrl+A checks all,
-    /// Ctrl+N inverts, 'a' accepts, Esc cancels. Returns null when cancelled.
+    /// The new-grove repo selection: a tick list. Space ticks and moves to the next row, Enter
+    /// submits, a click ticks, Ctrl+A checks all, Ctrl+N inverts, Esc cancels. Returns null when
+    /// cancelled.
     /// </summary>
     public static List<string>? PickRepos(List<RepoEntry> repos, CliOptions options, ArboristConfig config)
     {
@@ -257,35 +277,75 @@ internal static class ArbUi
         }
 
         ViewLayout layout = new(ColorEnabled(options));
+
+        void Toggle(int index)
+        {
+            if ((uint)index < (uint)repos.Count)
+            {
+                list.Checked[index] = !list.Checked[index];
+                layout.Changed();
+            }
+        }
+
         ArbInputRoot root = new()
         {
+            Layout = layout,
+            TakeFocus = true,
+            AutoFocus = true,
             KeyHandler = e =>
             {
+                e.Handled = true;
+                bool ctrl = (e.Modifiers & TerminalModifiers.Ctrl) != 0;
                 if (IsCtrlC(e))
                 {
                     stop.Value = true;
-                    e.Handled = true;
                 }
-                else if (e.Modifiers == TerminalModifiers.None && e.Char is ' ')
+                else if (ctrl && e.Char is TerminalChar.CtrlA or TerminalChar.CtrlN)
                 {
-                    // The VT decoder reports a typed space as plain text, not
-                    // TerminalKey.Space, so the tick is applied here.
-                    int index = list.SelectedIndex;
-                    if (index >= 0 && index < list.Checked.Count)
+                    for (int i = 0; i < repos.Count; i++)
                     {
-                        list.Checked[index] = !list.Checked[index];
-                        e.Handled = true;
+                        list.Checked[i] = e.Char is TerminalChar.CtrlA || !list.Checked[i];
+                    }
+
+                    layout.Changed();
+                }
+                else if (e.Char is ' ' || e.Key is TerminalKey.Space)
+                {
+                    // The VT decoder reports a typed space as plain text, not TerminalKey.Space.
+                    Toggle(list.SelectedIndex);
+                    list.SelectedIndex = Math.Min(list.SelectedIndex + 1, repos.Count - 1);
+                }
+                else if (e.Key is TerminalKey.Enter || e.Char is 'a' or 'A')
+                {
+                    accepted = Ticked() > 0;
+                    stop.Value = accepted;
+                    if (!accepted)
+                    {
+                        layout.Warn("No repository is ticked. A grove needs at least one: Space ticks the selected row.");
                     }
                 }
                 else if (e.Char is '?')
                 {
                     layout.ToggleAllKeys();
-                    e.Handled = true;
                 }
-                else if (e.Char is 'a' or 'A' && Ticked() > 0)
+                else if (ViewLayout.Move(e.Key, list.SelectedIndex, repos.Count, list.Scroll) is int index)
                 {
-                    accepted = true;
-                    stop.Value = true;
+                    list.SelectedIndex = index;
+                }
+                else
+                {
+                    // Keep the focus on the root; Esc goes on to close the view.
+                    e.Handled = e.Key is TerminalKey.Tab;
+                }
+            },
+            PointerPressedHandler = e =>
+            {
+                if (e.Button == TerminalMouseButton.Left
+                    && ViewLayout.RowAt(list, list.Scroll, repos.Count, e.UiX, e.UiY) is int index)
+                {
+                    list.SelectedIndex = index;
+                    Toggle(index);
+                    e.Handled = true;
                 }
             },
         };
@@ -296,8 +356,8 @@ internal static class ArbUi
             list.Scroll,
             () => list.SelectedIndex,
             () => layout.Keys(
-                ["Space ticks", "a accepts", "Esc cancels"],
-                ["Enter or click also ticks", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"])));
+                ["Space ticks", "Enter creates", "Esc cancels"],
+                ["click also ticks", "Ctrl+A all", "Ctrl+N invert", "Ctrl+C cancels"])));
 
         Run(root, layout, () => stop.Value ? TerminalLoopResult.Stop : TerminalLoopResult.Continue, mouse);
 

@@ -115,6 +115,9 @@ internal sealed class StatusDashboard
     private const int WatchIntervalMs = 2000;
     private const int PrTimeoutMs = 10000;
 
+    /// <summary>What a background action did. Problems open the warning popup (AC-Q12).</summary>
+    private sealed record WorkResult(string Message, IReadOnlyList<string> Problems);
+
     private enum DashboardAction
     {
         Quit,
@@ -148,7 +151,7 @@ internal sealed class StatusDashboard
     private bool _readingPrs;
 
     private string? _busy;
-    private Task<string> _work = Task.FromResult(string.Empty);
+    private Task<WorkResult> _work = Task.FromResult(new WorkResult(string.Empty, []));
 
     private string _filter = string.Empty;
     private bool _typingFilter;
@@ -193,6 +196,7 @@ internal sealed class StatusDashboard
 
         _root = new ArbUi.ArbInputRoot
         {
+            Layout = _layout,
             TakeFocus = true,
             AutoFocus = true,
             KeyHandler = OnKey,
@@ -211,7 +215,8 @@ internal sealed class StatusDashboard
         if (!_work.IsCompleted)
         {
             Console.Error.WriteLine($"Finishing: {_busy} (Ctrl+C stops waiting)");
-            Console.Error.WriteLine(_work.Result);
+            WorkResult result = _work.Result;
+            Console.Error.WriteLine(string.Join(Environment.NewLine, [result.Message, .. result.Problems.Select(p => $"warning: {p}")]));
         }
 
         return _action;
@@ -735,7 +740,7 @@ internal sealed class StatusDashboard
     }
 
     /// <summary>Runs one action at a time in the background and reports its result.</summary>
-    private void StartWork(string label, Func<string> work, bool refreshAfter)
+    private void StartWork(string label, Func<WorkResult> work, bool refreshAfter)
     {
         if (_busy is not null || _root.App is not { } app)
         {
@@ -747,14 +752,14 @@ internal sealed class StatusDashboard
         _layout.Changed();
         _work = Task.Run(() =>
         {
-            string result;
+            WorkResult result;
             try
             {
                 result = work();
             }
             catch (Exception error)
             {
-                result = $"{label} failed: {error.Message}";
+                result = new WorkResult($"{label} failed", [$"{label} failed: {error.Message}"]);
             }
 
             if (!_closed.IsCancellationRequested)
@@ -762,7 +767,12 @@ internal sealed class StatusDashboard
                 app.Post(() =>
                 {
                     _busy = null;
-                    Say(result);
+                    Say(result.Message);
+                    if (result.Problems.Count > 0)
+                    {
+                        _layout.Warn(string.Join('\n', result.Problems));
+                    }
+
                     if (refreshAfter)
                     {
                         Refresh(withPrs: false);
@@ -788,9 +798,7 @@ internal sealed class StatusDashboard
             {
                 using StateStore store = StateStore.OpenReadOnly();
                 Open.OpenResult result = Open.OpenCommands.OpenGrove(store.Load(), _config, grove, ide: null, herdr: false, dryRun: false);
-                return result.Warnings.Count > 0
-                    ? $"{result.Message} warning: {result.Warnings[0]}"
-                    : result.Message;
+                return new WorkResult(result.Message, result.Problems);
             },
             refreshAfter: false);
     }
@@ -812,7 +820,7 @@ internal sealed class StatusDashboard
                 GroveEntry entry = ForestPaths.Resolve(document, _config, grove).Grove;
                 Sync.SyncGroveResult result = Sync.SyncCommands.SyncGrove(document, _config, entry, merge: false, rebase: false);
                 string summary = $"synced {result.Updated.Count} tree(s), {result.Diverged.Count} diverged";
-                return result.Warnings.Count > 0 ? $"{summary} · {result.Warnings[0]}" : summary;
+                return new WorkResult(summary, result.Warnings);
             },
             refreshAfter: true);
     }
