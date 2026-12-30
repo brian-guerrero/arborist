@@ -30,7 +30,7 @@ while :; do
     echo "$out" | jq -r '.groves[0] | "  [\(.state)]  \(.path)"'
     echo
     echo "$out" | jq -r \
-        '.groves[0].trees[] | "  \(.repo)  \(.branch)  ↑\(.ahead) ↓\(.behind)  ●\(.dirtyFiles)"'
+        '.groves[0].trees[] | if .error then "  \(.repo)  unknown" else "  \(.repo)  \(.branch)  ↑\(.ahead) ↓\(.behind)  ●\(.dirtyFiles)" end'
     printf '\nrefreshing every 5s · '
     arborist_link "arborist://grove/$grove" "control-click to open the workspace"
     echo

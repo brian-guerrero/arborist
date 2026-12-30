@@ -83,14 +83,24 @@ internal static class SyncCommands
             GitResult fetch = GitCli.Fetch(treePath);
             if (fetch.ExitCode != 0)
             {
-                warnings.Add($"Could not fetch {treePath}: {FirstLine(fetch.StdErr)}");
+                warnings.Add($"Could not fetch {treePath}: {GitCli.ErrorLine(fetch.StdErr)}");
+                continue;
+            }
+
+            string target;
+            try
+            {
+                target = StartPoint(repo);
+            }
+            catch (ArbException error)
+            {
+                warnings.Add($"Could not update {treePath}: {error.Message}");
                 continue;
             }
 
             if (rebase)
             {
-                string rebaseTarget = StartPoint(repo);
-                GitResult rebaseResult = GitCli.Run(15000, treePath, "rebase", rebaseTarget);
+                GitResult rebaseResult = GitCli.RunToEnd(treePath, "rebase", target);
                 if (rebaseResult.ExitCode == 0)
                 {
                     updated.Add(treePath);
@@ -98,16 +108,15 @@ internal static class SyncCommands
                 else
                 {
                     diverged.Add(treePath);
-                    warnings.Add($"Conflict while rebasing {treePath}: {FirstLine(rebaseResult.StdErr)}");
+                    warnings.Add($"Conflict while rebasing {treePath}: {GitCli.ErrorLine(rebaseResult.StdErr)}");
                 }
 
                 continue;
             }
 
-            string fastForwardTarget = StartPoint(repo);
             GitResult ff = merge
-                ? GitCli.Run(15000, treePath, "merge", "--no-edit", fastForwardTarget)
-                : GitCli.Run(15000, treePath, "merge", "--ff-only", fastForwardTarget);
+                ? GitCli.RunToEnd(treePath, "merge", "--no-edit", target)
+                : GitCli.RunToEnd(treePath, "merge", "--ff-only", target);
             if (ff.ExitCode == 0)
             {
                 updated.Add(treePath);
@@ -151,14 +160,14 @@ internal static class SyncCommands
                         continue;
                     }
 
-                    GitResult abort = GitCli.Run(15000, treePath, "rebase", "--abort");
+                    GitResult abort = GitCli.RunToEnd(treePath, "rebase", "--abort");
                     if (abort.ExitCode == 0)
                     {
                         rebased.Add(treePath);
                     }
                     else
                     {
-                        warnings.Add($"Could not abort rebase in {treePath}: {FirstLine(abort.StdErr)}");
+                        warnings.Add($"Could not abort rebase in {treePath}: {GitCli.ErrorLine(abort.StdErr)}");
                     }
                 }
             }
@@ -191,7 +200,7 @@ internal static class SyncCommands
                 if (!continuing && !RebaseInProgress(treePath))
                 {
                     RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
-                    GitResult rebase = GitCli.Run(15000, treePath, "rebase", StartPoint(repo));
+                    GitResult rebase = GitCli.RunToEnd(treePath, "rebase", StartPoint(repo));
                     if (rebase.ExitCode != 0)
                     {
                         List<string> conflicts = ConflictedFiles(treePath);
@@ -203,7 +212,7 @@ internal static class SyncCommands
 
                         if (conflicts.Count == 0)
                         {
-                            warnings.Add($"  {FirstLine(rebase.StdErr)}");
+                            warnings.Add($"  {GitCli.ErrorLine(rebase.StdErr)}");
                         }
 
                         warnings.Add("Resolve the conflicts, then run arb rebase --continue or arb rebase --abort.");
@@ -215,7 +224,7 @@ internal static class SyncCommands
                 }
                 else if (RebaseInProgress(treePath))
                 {
-                    GitResult next = GitCli.Run(15000, treePath, "rebase", "--continue");
+                    GitResult next = GitCli.RunToEnd(treePath, "rebase", "--continue");
                     continuing = false;
                     if (next.ExitCode != 0)
                     {
@@ -291,7 +300,7 @@ internal static class SyncCommands
 
     private static List<string> ConflictedFiles(string treePath)
     {
-        GitResult result = GitCli.Run(treePath, "diff", "--name-only", "--diff-filter=U");
+        GitResult result = GitCli.RunToEnd(treePath, "diff", "--name-only", "--diff-filter=U");
         return result.ExitCode == 0
             ? result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList()
             : [];
@@ -314,9 +323,6 @@ internal static class SyncCommands
             }
         }
     }
-
-    private static string FirstLine(string text)
-        => text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "git exited with an error";
 }
 
 internal sealed class SyncResult

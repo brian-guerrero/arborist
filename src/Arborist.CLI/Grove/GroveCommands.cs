@@ -229,13 +229,13 @@ internal static class GroveCommands
 
             string repoRoot = repo?.Path ?? treePath;
             GitResult remove = options.Has("--force")
-                ? GitCli.Run(15000, repoRoot, "worktree", "remove", "--force", treePath)
+                ? GitCli.RunToEnd(repoRoot, "worktree", "remove", "--force", treePath)
                 : GitCli.WorktreeRemove(repoRoot, treePath);
             if (remove.ExitCode != 0)
             {
                 throw new ArbException(
                     "git-failed",
-                    $"Could not remove worktree '{treePath}': {FirstLine(remove.StdErr)}",
+                    $"Could not remove worktree '{treePath}': {GitCli.ErrorLine(remove.StdErr)}",
                     "Check the worktree state with git worktree list, then try again.",
                     5);
             }
@@ -428,7 +428,7 @@ internal static class GroveCommands
         {
             throw new ArbException(
                 "git-failed",
-                $"Could not create worktree for {repo.Name} at {treePath}: {FirstLine(result.StdErr)}",
+                $"Could not create worktree for {repo.Name} at {treePath}: {GitCli.ErrorLine(result.StdErr)}",
                 "Check the repository and branch name, then run arb new again.",
                 5);
         }
@@ -547,9 +547,6 @@ internal static class GroveCommands
             return [];
         }
     }
-
-    private static string FirstLine(string text)
-        => text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "git exited with an error";
 
     private static void WriteSimple(CliOptions options, string message, List<string>? warnings = null)
     {

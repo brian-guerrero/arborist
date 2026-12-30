@@ -158,8 +158,9 @@ internal static class PruneCommands
         {
             groves = BuildGroveModels(document, config, staleAge, offline, forceLocalCommits);
 
-            // Non-interactive JSON/text contract: locked candidates are reported as skipped.
-            foreach (PruneTreeModel tree in groves.SelectMany(g => g.Trees).Where(t => t.Candidate && t.Locked))
+            // Non-interactive JSON/text contract: locked candidates, and trees that could not be
+            // checked, are reported as skipped.
+            foreach (PruneTreeModel tree in groves.SelectMany(g => g.Trees).Where(t => t.Unknown || (t.Candidate && t.Locked)))
             {
                 skipped.Add(new PruneSkipped
                 {
@@ -251,15 +252,15 @@ internal static class PruneCommands
                 continue;
             }
 
-            GitResult branchCheck = GitCli.Run(repoRoot, "show-ref", "--verify", "--quiet", $"refs/heads/{entry.Branch}");
+            GitResult branchCheck = GitCli.RunToEnd(repoRoot, "show-ref", "--verify", "--quiet", $"refs/heads/{entry.Branch}");
             GitResult add;
             if (branchCheck.ExitCode == 0)
             {
-                add = GitCli.Run(15000, repoRoot, "worktree", "add", entry.Path, entry.Branch);
+                add = GitCli.RunToEnd(repoRoot, "worktree", "add", entry.Path, entry.Branch);
             }
             else if (!string.IsNullOrWhiteSpace(entry.Commit))
             {
-                add = GitCli.Run(15000, repoRoot, "worktree", "add", "-b", entry.Branch, entry.Path, entry.Commit);
+                add = GitCli.RunToEnd(repoRoot, "worktree", "add", "-b", entry.Branch, entry.Path, entry.Commit);
             }
             else
             {
@@ -269,7 +270,7 @@ internal static class PruneCommands
 
             if (add.ExitCode != 0)
             {
-                warnings.Add($"Could not restore {entry.Path}: {FirstLine(add.StdErr)}");
+                warnings.Add($"Could not restore {entry.Path}: {GitCli.ErrorLine(add.StdErr)}");
                 continue;
             }
 
@@ -328,7 +329,16 @@ internal static class PruneCommands
             .WithDegreeOfParallelism(Math.Min(8, Math.Max(1, items.Count)))
             .Select(item =>
             {
-                PruneTreeModel model = EvaluateTree(document, config, item.Grove, item.RepoName, staleAge, offline, forceLocalCommits, prTimeoutMs);
+                PruneTreeModel model;
+                try
+                {
+                    model = EvaluateTree(document, config, item.Grove, item.RepoName, staleAge, offline, forceLocalCommits, prTimeoutMs);
+                }
+                catch (ArbException error)
+                {
+                    model = UnknownTree(document, config, item.Grove, item.RepoName, error);
+                }
+
                 progress?.Invoke(Interlocked.Increment(ref done), items.Count);
                 return (Key: (item.Grove.Name, item.RepoName), Model: model);
             })
@@ -452,6 +462,24 @@ internal static class PruneCommands
             UnlockHint = string.Empty,
         };
 
+    /// <summary>A tree that git could not report on in time: listed, but never removable.</summary>
+    private static PruneTreeModel UnknownTree(ForestDocument document, ArboristConfig config, GroveEntry grove, string repoName, ArbException error)
+        => new()
+        {
+            Grove = grove.Name,
+            Repo = repoName,
+            Path = ForestPaths.TreePath(document, config, grove, repoName),
+            Branch = string.Empty,
+            Ahead = 0,
+            Behind = 0,
+            DirtyFiles = 0,
+            Reason = string.Empty,
+            Unknown = true,
+            Locked = true,
+            LockWhy = $"could not be checked: {error.Message.TrimEnd('.')}",
+            UnlockHint = "run arb prune again",
+        };
+
     /// <summary>The interactive apply: removes exactly the ticked trees (AC-Q8).</summary>
     private static void ApplyApproved(
         ForestDocument document,
@@ -479,7 +507,16 @@ internal static class PruneCommands
             List<PruneTreeModel> passing = [];
             foreach (PruneTreeModel tree in selected)
             {
-                string? skip = ReVerify(document, tree, forceLocalCommits);
+                string? skip;
+                try
+                {
+                    skip = ReVerify(document, tree, forceLocalCommits);
+                }
+                catch (ArbException error)
+                {
+                    skip = $"{tree.Repo} in {tree.Grove} could not be checked again, so it was not pruned: {error.Message}";
+                }
+
                 if (skip is not null)
                 {
                     skipped.Add(new PruneSkipped
@@ -621,7 +658,7 @@ internal static class PruneCommands
         string? commit = null;
         if (Directory.Exists(tree.Path))
         {
-            GitResult head = GitCli.Run(tree.Path, "rev-parse", "HEAD");
+            GitResult head = GitCli.RunToEnd(tree.Path, "rev-parse", "HEAD");
             if (head.ExitCode == 0)
             {
                 commit = head.StdOut;
@@ -633,7 +670,7 @@ internal static class PruneCommands
             GitResult remove = GitCli.WorktreeRemove(repoRoot, tree.Path);
             if (remove.ExitCode != 0)
             {
-                warnings.Add($"Could not remove {tree.Path}: {FirstLine(remove.StdErr)}");
+                warnings.Add($"Could not remove {tree.Path}: {GitCli.ErrorLine(remove.StdErr)}");
                 return false;
             }
         }
@@ -643,10 +680,10 @@ internal static class PruneCommands
             && tree.Branch.Length > 0
             && !tree.Branch.StartsWith("HEAD", StringComparison.Ordinal))
         {
-            GitResult branch = GitCli.Run(repoRoot, "branch", "-d", tree.Branch);
+            GitResult branch = GitCli.RunToEnd(repoRoot, "branch", "-d", tree.Branch);
             if (branch.ExitCode != 0)
             {
-                warnings.Add($"Worktree {tree.Path} was removed, but branch {tree.Branch} was kept: {FirstLine(branch.StdErr)}");
+                warnings.Add($"Worktree {tree.Path} was removed, but branch {tree.Branch} was kept: {GitCli.ErrorLine(branch.StdErr)}");
             }
         }
 
@@ -935,7 +972,4 @@ internal static class PruneCommands
         File.WriteAllText(temp, JsonSerializer.Serialize(new UndoDocument { Removed = entries }, PruneJsonContext.Default.UndoDocument));
         File.Move(temp, path, overwrite: true);
     }
-
-    private static string FirstLine(string text)
-        => text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "git exited with an error";
 }

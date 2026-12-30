@@ -11,11 +11,39 @@ internal static class GitCli
 {
     private const int LocalTimeoutMs = 2000;
     private const int RemoteTimeoutMs = 5000;
+    private const int FetchTimeoutMs = 15000;
 
+    /// <summary>For local reads: git is killed when it takes longer than two seconds.</summary>
     public static GitResult Run(string workingDirectory, params string[] arguments)
         => Run(LocalTimeoutMs, workingDirectory, arguments);
 
     public static GitResult Run(int timeoutMs, string? workingDirectory, params string[] arguments)
+        => Execute(timeoutMs, GitProcess.Kill, workingDirectory, arguments);
+
+    /// <summary>
+    /// For local writes, and for reads that a half-finished write depends on: no time limit,
+    /// because stopping git halfway can leave a lock file or half a checkout behind. Ctrl+C still
+    /// reaches git, which then cleans up after itself.
+    /// </summary>
+    public static GitResult RunToEnd(string workingDirectory, params string[] arguments)
+        => Execute(Timeout.Infinite, GitProcess.Kill, workingDirectory, arguments);
+
+    /// <summary>For network calls, which could wait forever: git is asked to stop after the time
+    /// limit, so that it removes its lock and temporary files.</summary>
+    public static GitResult RunNetwork(int timeoutMs, string? workingDirectory, params string[] arguments)
+        => Execute(timeoutMs, GitProcess.Stop, workingDirectory, arguments);
+
+    /// <summary>The line of git's stderr that says what went wrong. Progress and hints surround
+    /// it, and a progress line that ends in a carriage return shares its line.</summary>
+    public static string ErrorLine(string stderr)
+    {
+        string[] lines = stderr.Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return lines.FirstOrDefault(l => l.StartsWith("fatal:", StringComparison.Ordinal) || l.StartsWith("error:", StringComparison.Ordinal))
+            ?? lines.LastOrDefault()
+            ?? "git exited with an error";
+    }
+
+    private static GitResult Execute(int timeoutMs, Action<Process> stop, string? workingDirectory, string[] arguments)
     {
         ProcessStartInfo startInfo = new("git")
         {
@@ -49,15 +77,7 @@ internal static class GitCli
 
         if (!process.WaitForExit(timeoutMs))
         {
-            try
-            {
-                process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException)
-            {
-                // The process exited between the timeout check and Kill.
-            }
-
+            stop(process);
             throw new ArbException(
                 "git-failed",
                 $"git {string.Join(' ', arguments)} timed out after {timeoutMs} ms.",
@@ -150,7 +170,7 @@ internal static class GitCli
 
     public static string DetectRemoteDefaultBranch(string url)
     {
-        GitResult result = Run(RemoteTimeoutMs, null, "ls-remote", "--symref", url, "HEAD");
+        GitResult result = RunNetwork(RemoteTimeoutMs, null, "ls-remote", "--symref", url, "HEAD");
         if (result.ExitCode == 0)
         {
             foreach (string line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -278,13 +298,13 @@ internal static class GitCli
     }
 
     public static GitResult WorktreeAdd(string repoRoot, string worktreePath, string branch, string startPoint)
-        => Run(15000, repoRoot, "worktree", "add", "-b", branch, worktreePath, startPoint);
+        => RunToEnd(repoRoot, "worktree", "add", "-b", branch, worktreePath, startPoint);
 
     public static GitResult WorktreeRemove(string repoRoot, string worktreePath)
-        => Run(15000, repoRoot, "worktree", "remove", worktreePath);
+        => RunToEnd(repoRoot, "worktree", "remove", worktreePath);
 
     public static GitResult DeleteBranch(string repoRoot, string branch)
-        => Run(5000, repoRoot, "branch", "-D", branch);
+        => RunToEnd(repoRoot, "branch", "-D", branch);
 
     public static bool TreeHasChanges(string treePath)
     {
@@ -292,8 +312,18 @@ internal static class GitCli
         return result.ExitCode != 0 || result.StdOut.Length > 0;
     }
 
+    /// <summary>A fetch that takes too long counts as failed, so a sync goes on to its next tree.</summary>
     public static GitResult Fetch(string treePath)
-        => Run(15000, treePath, "fetch", "--prune");
+    {
+        try
+        {
+            return RunNetwork(FetchTimeoutMs, treePath, "fetch", "--prune");
+        }
+        catch (ArbException error)
+        {
+            return new GitResult(-1, string.Empty, error.Message);
+        }
+    }
 
     /// <summary>Reads branch, ahead/behind, and dirty file count with local git only.</summary>
     public static TreeInfo? ReadTreeInfo(string treePath, string? baseBranch = null)

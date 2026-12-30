@@ -276,4 +276,41 @@ public sealed class PruneReviewViewTests : ForestTest
         StringAssert.Contains(result.Output, "Prune cancelled");
         Assert.IsTrue(Directory.Exists(TreePath("kept", "repo-a")), "backing out removed the ticked tree");
     }
+
+    /// <summary>Makes `git status` in one grove's trees slower than arb waits for a read.</summary>
+    private void SlowStatus(string grove)
+        => InstallStub("git", $"case \"$PWD $*\" in *'/{grove}/'*' status '*) sleep 3 ;; esac\nPATH=${{PATH#*:}}\nexec git \"$@\"");
+
+    [TestMethod]
+    public async Task ATreeThatCannotBeCheckedIsLocked()
+    {
+        await MergedGrove("merged", "repo-a");
+        SlowStatus("merged");
+
+        RunView(["prune", "--offline"], view =>
+        {
+            Ready(view);
+            view.Shows("unknown");
+            view.Shows("LOCKED");
+            view.Shows("timed out");
+            view.Type(" ");
+            view.Shows("0 tree(s) ticked");
+            view.Key(TerminalKey.Escape);
+        });
+    }
+
+    [TestMethod]
+    public async Task ATickedTreeThatCannotBeCheckedAgainIsSkipped()
+    {
+        await MergedGrove("merged", "repo-a");
+
+        CliResult result = RunView(["prune", "--apply", "--offline"], [
+            Review(_ => SlowStatus("merged")),
+            Confirm("y"),
+        ]);
+
+        Assert.AreEqual(0, result.ExitCode, result.Output);
+        StringAssert.Contains(result.StdErr, "Skipped merged/repo-a");
+        Assert.IsTrue(Directory.Exists(TreePath("merged", "repo-a")));
+    }
 }

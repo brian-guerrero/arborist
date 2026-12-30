@@ -90,9 +90,19 @@ internal static class StatusCommands
         GroveEntry grove = document.Groves.First(g => string.Equals(g.Name, groveName, StringComparison.Ordinal));
         int ahead = 0;
         int dirty = 0;
+        bool unknown = false;
         foreach (string repoName in grove.Repos)
         {
-            TreeInfo? info = GitCli.ReadTreeInfo(ForestPaths.TreePath(document, config, grove, repoName));
+            TreeInfo? info = null;
+            try
+            {
+                info = GitCli.ReadTreeInfo(ForestPaths.TreePath(document, config, grove, repoName));
+            }
+            catch (ArbException)
+            {
+                unknown = true;
+            }
+
             if (info is not null)
             {
                 ahead += info.Ahead;
@@ -109,6 +119,11 @@ internal static class StatusCommands
         if (dirty > 0)
         {
             segment += $" ●{dirty}";
+        }
+
+        if (unknown)
+        {
+            segment += " ?";
         }
 
         Console.Out.WriteLine(segment);
@@ -153,7 +168,25 @@ internal static class StatusCommands
             .WithDegreeOfParallelism(Math.Min(8, Math.Max(1, items.Count)))
             .Select(item =>
             {
-                TreeStatus status = BuildTree(document, config, item.Grove, item.Repo, warnings, config.Groves.StaleDays);
+                TreeStatus status;
+                try
+                {
+                    status = BuildTree(document, config, item.Grove, item.Repo, warnings, config.Groves.StaleDays);
+                }
+                catch (ArbException error)
+                {
+                    status = new TreeStatus
+                    {
+                        Repo = item.Repo,
+                        Path = ForestPaths.TreePath(document, config, item.Grove, item.Repo),
+                        Error = error.Message,
+                    };
+                    lock (warnings)
+                    {
+                        warnings.Add($"Could not read tree '{item.Repo}' in grove '{item.Grove.Name}': {error.Message}");
+                    }
+                }
+
                 return (Key: $"{item.Grove.Name}\0{item.Repo}", status);
             })
             .ToDictionary(x => x.Key, x => x.status);
@@ -370,6 +403,12 @@ internal static class StatusCommands
                 if (tree.State == "missing")
                 {
                     sb.AppendLine($"  {tree.Repo,-20} missing  {tree.Path}");
+                    continue;
+                }
+
+                if (tree.Error is not null)
+                {
+                    sb.AppendLine($"  {tree.Repo,-20} unknown  {tree.Path}");
                     continue;
                 }
 

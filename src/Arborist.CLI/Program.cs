@@ -74,7 +74,7 @@ try
         _ => throw UnknownCommand(options),
     };
 }
-catch (ArbException error)
+catch (Exception wrapped) when (ArbException.From(wrapped) is { } error)
 {
     OutputWriter.WriteError(error, json);
     return error.ExitCode;

@@ -206,6 +206,7 @@ Every `--json` command prints a single JSON object to stdout with a `schemaVersi
 - `state` is one of `active`, `partial`, `missing`.
 - `pr` is `null` when no provider is available or no PR exists; `pr.state` is `open`, `merged`, or `closed`.
 - `pruneCandidate` is `null` or `{ "reason": "merged" | "pr-closed" | "stale" | "missing", "safe": true | false }`; `safe` is `false` when the tree has dirty files or unpushed commits.
+- A tree’s `error` is `null`, or says why git could not report on it in time. Its branch and counts are then unknown and `pruneCandidate` is `null`; `arb prune` lists it under `skipped`.
 - `arb prune` returns `{ "schemaVersion": 1, "dryRun": true, "removed": [], "skipped": [{ "repo", "path", "why" }] }`.
 - Errors with `--json` print `{ "schemaVersion": 1, "error": { "code": "grove-exists", "message": "...", "hint": "..." } }` to stdout and set a non-zero exit code.
 - `warnings` carries non-fatal problems, such as an unreachable provider, so a caller can show them without failing.
