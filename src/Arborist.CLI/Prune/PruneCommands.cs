@@ -382,9 +382,8 @@ internal static class PruneCommands
         }
 
         PrInfo? pr = offline ? null : Status.StatusCommands.TryReadPr(repo, info.Branch, prTimeoutMs);
-        bool mergedSignal = pr?.State == "merged"
-            || IsMergedIntoDefaultWithWork(repo, info.Branch)
-            || BranchWasMerged(repo, info.Branch);
+        Landed landed = ReadLanded(repo, info.Branch);
+        bool mergedSignal = pr?.State == "merged" || landed != Landed.No;
 
         string reason = string.Empty;
         if (mergedSignal && info.Ahead > 0 && !forceLocalCommits)
@@ -395,7 +394,7 @@ internal static class PruneCommands
         {
             reason = pr.State == "merged" ? "merged" : "pr-closed";
         }
-        else if (IsMergedIntoDefaultWithWork(repo, info.Branch))
+        else if (landed == Landed.Whole)
         {
             reason = "merged";
         }
@@ -630,8 +629,7 @@ internal static class PruneCommands
         if (info.Ahead > 0)
         {
             bool merged = tree.Reason is "merged" or "unsafe"
-                || IsMergedIntoDefaultWithWork(repo, info.Branch)
-                || BranchWasMerged(repo, info.Branch);
+                || ReadLanded(repo, info.Branch) != Landed.No;
             if (!(merged && forceLocalCommits))
             {
                 return $"{tree.Repo} in {tree.Grove} has {info.Ahead} unpushed commit(s); it changed after the review, so it was not pruned.";
@@ -867,76 +865,141 @@ internal static class PruneCommands
         _ => $"{tree.Repo} in {tree.Grove} {tree.LockWhy}.",
     };
 
-    private static bool BranchWasMerged(RepoEntry? repo, string branch)
+    /// <summary>How much of a branch is already on the default branch.</summary>
+    private enum Landed
+    {
+        No,
+
+        /// <summary>An earlier state of the branch was merged; commits were added since (AC-P6).</summary>
+        Earlier,
+
+        /// <summary>Everything on the branch is on the default branch.</summary>
+        Whole,
+    }
+
+    /// <summary>
+    /// Compares a branch with origin's default branch (the local one is rarely updated when the
+    /// work happens in groves). Anything unclear counts as not landed, so the tree stays.
+    /// </summary>
+    private static Landed ReadLanded(RepoEntry? repo, string branch)
     {
         if (repo?.Path is null || !Directory.Exists(repo.Path)
             || string.IsNullOrWhiteSpace(repo.DefaultBranch)
             || branch.StartsWith("HEAD", StringComparison.Ordinal))
         {
-            return false;
+            return Landed.No;
         }
 
-        // Squash or rebase merge: equivalent patches exist on the default branch.
-        GitResult cherry = GitCli.Run(repo.Path, "cherry", repo.DefaultBranch, branch);
-        if (cherry.ExitCode == 0
-            && cherry.StdOut.Split('\n').Any(line => line.StartsWith("- ", StringComparison.Ordinal)))
+        string target = GitCli.ResolveStartPoint(repo.Path, repo.DefaultBranch);
+        if (GitCli.IsAncestor(repo.Path, branch, target))
         {
-            return true;
+            // AC-P1: a branch that never carried work is a fresh grove, not a merged one.
+            return GitCli.IsZeroCommitBranch(repo.Path, branch, repo.DefaultBranch) ? Landed.No : Landed.Whole;
         }
 
-        // Merge commit on the default branch whose second parent is on this branch.
-        GitResult commits = GitCli.Run(repo.Path, "rev-list", branch);
-        if (commits.ExitCode != 0)
+        // Rebase merge: each commit has an equivalent on the target. git cherry lists the oldest
+        // first and leaves out merge commits, whose conflict resolutions may exist only here.
+        string[] commits = GitLines(repo.Path, "cherry", target, branch);
+        if (commits.Length > 0
+            && commits.All(IsOnTarget)
+            && GitCli.Run(repo.Path, "rev-list", "--merges", $"{target}..{branch}") is { ExitCode: 0, StdOut: "" })
         {
-            return false;
+            return Landed.Whole;
         }
 
-        HashSet<string> branchCommits = new(
-            commits.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-            StringComparer.Ordinal);
-        GitResult merges = GitCli.Run(repo.Path, "log", "--merges", "-n", "100", "--format=%P", repo.DefaultBranch);
-        if (merges.ExitCode != 0)
+        Landed squashed = ReadSquashed(repo.Path, target, branch);
+        if (squashed != Landed.No)
         {
-            return false;
+            return squashed;
         }
 
-        foreach (string line in merges.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            string[] parents = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 1; i < parents.Length; i++)
-            {
-                if (branchCommits.Contains(parents[i]))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsMergedIntoDefault(RepoEntry? repo, string branch)
-    {
-        if (repo?.Path is null || !Directory.Exists(repo.Path) || string.IsNullOrWhiteSpace(repo.DefaultBranch)
-            || branch.StartsWith("HEAD", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        GitResult check = GitCli.Run(repo.Path, "merge-base", "--is-ancestor", branch, repo.DefaultBranch);
-        return check.ExitCode == 0;
+        // Only the oldest commits count as an earlier merge: one from the middle was cherry-picked.
+        return (commits.Length > 0 && IsOnTarget(commits[0])) || HasMergeCommit(repo.Path, target, branch)
+            ? Landed.Earlier
+            : Landed.No;
     }
 
     /// <summary>
-    /// AC-P1: the branch is merged into the default branch AND carried work of its own. A
-    /// zero-commit branch (still an old tip of the default branch, never advanced) is a fresh
-    /// grove, not a merged one, so it is not a candidate; only stale, a provider PR, or a
-    /// manual tick in the review can prune it.
+    /// Squash merge: squashes the branch, as it is now and as it was at each earlier commit, onto
+    /// the merge base and asks git cherry which of those the target has. The squashes become the
+    /// parents of one throwaway commit, so a single git cherry checks them all. No ref points to
+    /// these commits, so git's own cleanup removes them.
     /// </summary>
-    private static bool IsMergedIntoDefaultWithWork(RepoEntry? repo, string branch)
-        => IsMergedIntoDefault(repo, branch)
-            && !(repo is { Path: not null, DefaultBranch.Length: > 0 }
-                && GitCli.IsZeroCommitBranch(repo.Path, branch, repo.DefaultBranch));
+    private static Landed ReadSquashed(string repoRoot, string target, string branch)
+    {
+        string[] mergeBase = GitLines(repoRoot, "merge-base", target, branch);
+        if (mergeBase.Length != 1)
+        {
+            return Landed.No;
+        }
+
+        string from = mergeBase[0];
+        string[] baseTree = GitLines(repoRoot, "rev-parse", from + "^{tree}");
+        string[] trees = GitLines(repoRoot, "log", "--no-show-signature", "--first-parent", "-n", "100", "--format=%T", $"{from}..{branch}");
+        if (baseTree.Length != 1 || trees.Length == 0)
+        {
+            return Landed.No;
+        }
+
+        // A state without changes would match any empty commit on the target.
+        List<string> squashes = [];
+        string? whole = null;
+        foreach (string tree in trees.Distinct().Where(t => t != baseTree[0]))
+        {
+            string[] squash = CommitTree(repoRoot, tree, [from]);
+            if (squash.Length != 1)
+            {
+                return Landed.No;
+            }
+
+            squashes.Add(squash[0]);
+            if (tree == trees[0])
+            {
+                whole = squash[0];
+            }
+        }
+
+        if (squashes.Count == 0)
+        {
+            return Landed.No;
+        }
+
+        string[] all = CommitTree(repoRoot, baseTree[0], [from, .. squashes]);
+        if (all.Length != 1)
+        {
+            return Landed.No;
+        }
+
+        HashSet<string> found = GitLines(repoRoot, "cherry", target, all[0]).Where(IsOnTarget).Select(line => line[2..]).ToHashSet();
+        return found.Count == 0 ? Landed.No
+            : whole is not null && found.Contains(whole) ? Landed.Whole
+            : Landed.Earlier;
+    }
+
+    /// <summary>True when a merge commit the branch does not have merged one of its commits.</summary>
+    private static bool HasMergeCommit(string repoRoot, string target, string branch)
+    {
+        HashSet<string> branchCommits = [.. GitLines(repoRoot, "rev-list", branch, "--")];
+        return GitLines(repoRoot, "log", "--merges", "-n", "100", "--format=%P", $"{branch}..{target}")
+            .Any(parents => parents.Split(' ').Skip(1).Any(branchCommits.Contains));
+    }
+
+    private static bool IsOnTarget(string cherryLine) => cherryLine.StartsWith("- ", StringComparison.Ordinal);
+
+    /// <summary>Creates a commit without touching any ref; it needs no configured git identity.</summary>
+    private static string[] CommitTree(string repoRoot, string tree, IEnumerable<string> parents)
+        => GitLines(
+            repoRoot,
+            ["-c", "user.name=arb", "-c", "user.email=arb@localhost", "commit-tree", tree, "-m", "arb prune check", .. parents.SelectMany(p => new[] { "-p", p })]);
+
+    /// <summary>The lines git printed, or none when it failed.</summary>
+    private static string[] GitLines(string repoRoot, params string[] arguments)
+    {
+        GitResult result = GitCli.Run(repoRoot, arguments);
+        return result.ExitCode == 0
+            ? result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : [];
+    }
 
     private static bool IsStale(string treePath, TimeSpan staleAge)
     {
