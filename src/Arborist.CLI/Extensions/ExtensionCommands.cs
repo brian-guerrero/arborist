@@ -59,7 +59,7 @@ internal static class ExtensionCommands
         else if (source.EndsWith(".git", StringComparison.OrdinalIgnoreCase) || input.Contains("://", StringComparison.Ordinal) || input.StartsWith("git@", StringComparison.Ordinal))
         {
             string temp = Path.Combine(Path.GetTempPath(), $"arb-ext-{Guid.NewGuid():N}");
-            Git.GitCli.Run(60000, null, "clone", "--depth", "1", input, temp);
+            Git.GitCli.RunNetwork(60000, null, "clone", "--depth", "1", input, temp);
             workFolder = temp;
         }
         else
