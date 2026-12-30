@@ -152,23 +152,49 @@ internal static class SyncCommands
         {
             foreach (GroveEntry grove in groves)
             {
+                RebaseRecord record = OpenRecord(grove);
+                bool failed = false;
                 foreach (string repoName in grove.Repos)
                 {
                     string treePath = ForestPaths.TreePath(document, config, grove, repoName);
-                    if (!RebaseInProgress(treePath))
+                    bool aborted = false;
+                    if (RebaseInProgress(treePath))
                     {
-                        continue;
+                        if (record.Exists && !record.IsUntouched(repoName, treePath))
+                        {
+                            warnings.Add(record.LeftAlone(repoName, treePath, "the rebase in progress there is not the one arb started"));
+                            continue;
+                        }
+
+                        GitResult abort = GitCli.RunToEnd(treePath, "rebase", "--abort");
+                        if (abort.ExitCode != 0)
+                        {
+                            warnings.Add($"Could not abort rebase in {treePath}: {GitCli.ErrorLine(abort.StdErr)}");
+                            failed = true;
+                            continue;
+                        }
+
+                        aborted = true;
                     }
 
-                    GitResult abort = GitCli.RunToEnd(treePath, "rebase", "--abort");
-                    if (abort.ExitCode == 0)
+                    // AC-D2: trees that rebased before the conflict go back too.
+                    bool restored = record.Restore(repoName, treePath, out string? warning, out bool restoreFailed);
+                    failed |= restoreFailed;
+                    if (warning is not null)
+                    {
+                        warnings.Add(warning);
+                    }
+
+                    if (aborted || restored)
                     {
                         rebased.Add(treePath);
                     }
-                    else
-                    {
-                        warnings.Add($"Could not abort rebase in {treePath}: {GitCli.ErrorLine(abort.StdErr)}");
-                    }
+                }
+
+                // Kept after a git failure, so --abort can be tried again.
+                if (record.Exists && !failed)
+                {
+                    record.Clear();
                 }
             }
 
@@ -177,7 +203,15 @@ internal static class SyncCommands
         }
 
         bool continuing = options.Has("--continue");
-        if (continuing && !groves.Any(g => g.Repos.Any(r => RebaseInProgress(ForestPaths.TreePath(document, config, g, r)))))
+        if (continuing)
+        {
+            // Resume only the groves a run stopped in; the others were never part of it.
+            groves = groves
+                .Where(g => OpenRecord(g).Exists || g.Repos.Any(r => RebaseInProgress(ForestPaths.TreePath(document, config, g, r))))
+                .ToList();
+        }
+
+        if (continuing && groves.Count == 0)
         {
             throw new ArbException(
                 "sync-conflict",
@@ -186,8 +220,24 @@ internal static class SyncCommands
                 5);
         }
 
+        // Every tree's position is recorded before the first one moves. A run that starts while a
+        // record exists resumes it: the original positions stay.
+        List<(GroveEntry Grove, RebaseRecord Record, bool Resumed)> runs = [];
         foreach (GroveEntry grove in groves)
         {
+            RebaseRecord record = OpenRecord(grove);
+            runs.Add((grove, record, record.Exists));
+        }
+
+        foreach ((GroveEntry grove, RebaseRecord record, _) in runs)
+        {
+            record.AddMissing(grove.Repos.Select(r => (r, ForestPaths.TreePath(document, config, grove, r))));
+        }
+
+        foreach ((GroveEntry grove, RebaseRecord record, bool resumed) in runs)
+        {
+            // Without a record, --continue starts at the tree whose rebase is in progress.
+            bool skipping = continuing && !resumed;
             foreach (string repoName in grove.Repos)
             {
                 string treePath = ForestPaths.TreePath(document, config, grove, repoName);
@@ -197,7 +247,14 @@ internal static class SyncCommands
                     continue;
                 }
 
-                if (!continuing && !RebaseInProgress(treePath))
+                bool inProgress = RebaseInProgress(treePath);
+                if (!inProgress && (skipping || (continuing && record.IsRebased(repoName))))
+                {
+                    continue;
+                }
+
+                bool untouched = record.IsUntouched(repoName, treePath);
+                if (!inProgress)
                 {
                     RepoEntry? repo = document.Repos.FirstOrDefault(r => string.Equals(r.Name, repoName, StringComparison.OrdinalIgnoreCase));
                     GitResult rebase = GitCli.RunToEnd(treePath, "rebase", StartPoint(repo));
@@ -216,16 +273,22 @@ internal static class SyncCommands
                         }
 
                         warnings.Add("Resolve the conflicts, then run arb rebase --continue or arb rebase --abort.");
+                        if (!RebaseInProgress(treePath) && runs.All(r => !r.Resumed && r.Record.NothingMoved))
+                        {
+                            // Git refused to start and no tree has moved: there is nothing to abort.
+                            ClearRecords();
+                        }
+
                         WriteResult(options, $"Rebase stopped at {treePath}.", rebased, warnings);
                         return 5;
                     }
 
                     rebased.Add(treePath);
                 }
-                else if (RebaseInProgress(treePath))
+                else
                 {
                     GitResult next = GitCli.RunToEnd(treePath, "rebase", "--continue");
-                    continuing = false;
+                    skipping = false;
                     if (next.ExitCode != 0)
                     {
                         List<string> conflicts = ConflictedFiles(treePath);
@@ -242,11 +305,33 @@ internal static class SyncCommands
 
                     rebased.Add(treePath);
                 }
+
+                // Work added since arb last left the tree is not arb's to discard, so such a tree
+                // is not marked and --abort leaves it alone.
+                if (untouched)
+                {
+                    record.SetRebased(repoName, treePath);
+                }
             }
         }
 
+        ClearRecords();
         WriteResult(options, $"Rebased {rebased.Count} tree(s).", rebased, warnings);
         return warnings.Count > 0 ? 5 : 0;
+
+        RebaseRecord OpenRecord(GroveEntry grove)
+            => RebaseRecord.Open(ForestPaths.GrovePath(document, config, grove));
+
+        void ClearRecords()
+        {
+            foreach ((_, RebaseRecord record, _) in runs)
+            {
+                if (record.Exists)
+                {
+                    record.Clear();
+                }
+            }
+        }
     }
 
     private static string StartPoint(RepoEntry? repo)
