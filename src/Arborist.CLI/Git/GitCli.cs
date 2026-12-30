@@ -28,6 +28,10 @@ internal static class GitCli
     public static GitResult RunToEnd(string workingDirectory, params string[] arguments)
         => Execute(Timeout.Infinite, GitProcess.Kill, workingDirectory, arguments);
 
+    /// <summary>A local write that uses another index file than the tree's own.</summary>
+    public static GitResult RunWithIndex(string indexFile, string workingDirectory, params string[] arguments)
+        => Execute(Timeout.Infinite, GitProcess.Kill, workingDirectory, arguments, indexFile);
+
     /// <summary>For network calls, which could wait forever: git is asked to stop after the time
     /// limit, so that it removes its lock and temporary files.</summary>
     public static GitResult RunNetwork(int timeoutMs, string? workingDirectory, params string[] arguments)
@@ -43,7 +47,7 @@ internal static class GitCli
             ?? "git exited with an error";
     }
 
-    private static GitResult Execute(int timeoutMs, Action<Process> stop, string? workingDirectory, string[] arguments)
+    private static GitResult Execute(int timeoutMs, Action<Process> stop, string? workingDirectory, string[] arguments, string? indexFile = null)
     {
         ProcessStartInfo startInfo = new("git")
         {
@@ -68,6 +72,10 @@ internal static class GitCli
         startInfo.Environment["GIT_OPTIONAL_LOCKS"] = "0";
         startInfo.Environment["GIT_EDITOR"] = "true";
         startInfo.Environment["GIT_SEQUENCE_EDITOR"] = "true";
+        if (indexFile is not null)
+        {
+            startInfo.Environment["GIT_INDEX_FILE"] = indexFile;
+        }
 
         using Process process = Process.Start(startInfo)
             ?? throw new ArbException("git-failed", "Could not start git.", "Install git 2.30 or newer and make sure it is on PATH.", 5);

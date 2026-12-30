@@ -28,6 +28,11 @@ internal sealed class UndoEntry
 
     [JsonPropertyName("commit")]
     public string? Commit { get; set; }
+
+    /// <summary>The ref that holds a forced tree's commits and uncommitted files (AC-P9).</summary>
+    [JsonPropertyName("saved")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Saved { get; set; }
 }
 
 internal sealed class UndoDocument
@@ -140,6 +145,7 @@ internal static class PruneCommands
             approved = Ui.PruneReview.Show(
                 progress => groves = BuildGroveModels(document, config, staleAge, offline, forceLocalCommits, prTimeoutMs: 5000, progress),
                 dryRun: !apply,
+                keepBranch,
                 options,
                 config);
             if (approved is null)
@@ -199,7 +205,7 @@ internal static class PruneCommands
             SaveState(store, document, config, groves, removed, undoEntries);
         }
 
-        WriteOutput(options, apply, interactive, candidates, removed, skipped, partial, warnings);
+        WriteOutput(options, apply, interactive, undoEntries.Any(e => e.Saved is not null), candidates, removed, skipped, partial, warnings);
         return 0;
     }
 
@@ -223,8 +229,16 @@ internal static class PruneCommands
         List<string> restored = [];
         List<string> warnings = [];
 
+        // Forced trees that stay unrestored keep their record, so undo can be run again.
+        List<UndoEntry> left = [];
+
         foreach (UndoEntry entry in undo.Removed)
         {
+            if (entry.Saved is not null)
+            {
+                left.Add(entry);
+            }
+
             GroveEntry? grove = document.Groves.FirstOrDefault(g => string.Equals(g.Name, entry.Grove, StringComparison.Ordinal));
             if (grove is null)
             {
@@ -258,6 +272,10 @@ internal static class PruneCommands
             {
                 add = GitCli.RunToEnd(repoRoot, "worktree", "add", entry.Path, entry.Branch);
             }
+            else if (!string.IsNullOrWhiteSpace(entry.Commit) && entry.Branch.StartsWith("HEAD", StringComparison.Ordinal))
+            {
+                add = GitCli.RunToEnd(repoRoot, "worktree", "add", "--detach", entry.Path, entry.Commit);
+            }
             else if (!string.IsNullOrWhiteSpace(entry.Commit))
             {
                 add = GitCli.RunToEnd(repoRoot, "worktree", "add", "-b", entry.Branch, entry.Path, entry.Commit);
@@ -280,10 +298,24 @@ internal static class PruneCommands
             }
 
             restored.Add(entry.Path);
+            left.Remove(entry);
+            if (entry.Saved is not null && ForcedRemoval.Restore(repoRoot, entry) is { } warning)
+            {
+                warnings.Add(warning);
+            }
         }
 
+        // A grove that got no tree back does not come back either.
+        document.Groves.RemoveAll(g => g.Repos.Count == 0 && left.Any(e => e.Grove == g.Name));
         store.Save(document);
-        File.Delete(undoPath);
+        if (left.Count > 0)
+        {
+            SaveUndo(store.Home, left);
+        }
+        else
+        {
+            File.Delete(undoPath);
+        }
 
         string message = $"Restored {restored.Count} tree(s) from the last prune.";
         if (options.Json)
@@ -413,7 +445,7 @@ internal static class PruneCommands
         {
             locked = true;
             lockWhy = $"has {info.DirtyFiles} uncommitted file(s)";
-            unlockHint = $"commit or stash them, or run: arb grove remove {grove.Name} {repoName} --force";
+            unlockHint = "press f to force it, or commit or stash them";
         }
         else if (info.Ahead > 0 && !(mergedSignal && forceLocalCommits))
         {
@@ -421,12 +453,12 @@ internal static class PruneCommands
             if (mergedSignal)
             {
                 lockWhy = $"merged but has {info.Ahead} local commit(s)";
-                unlockHint = "rerun with --force-local-commits";
+                unlockHint = "press f to force it, or rerun with --force-local-commits";
             }
             else
             {
                 lockWhy = $"has {info.Ahead} unpushed commit(s)";
-                unlockHint = $"push them, or run: arb grove remove {grove.Name} {repoName} --force";
+                unlockHint = "press f to force it, or push them";
             }
         }
 
@@ -510,7 +542,7 @@ internal static class PruneCommands
                 string? skip;
                 try
                 {
-                    skip = ReVerify(document, tree, forceLocalCommits);
+                    skip = tree.Forced ? ReVerifyForced(tree, keepBranch) : ReVerify(document, tree, forceLocalCommits);
                 }
                 catch (ArbException error)
                 {
@@ -641,6 +673,14 @@ internal static class PruneCommands
         return null;
     }
 
+    /// <summary>A forced tree may only lose what the user saw and confirmed (AC-P8).</summary>
+    private static string? ReVerifyForced(PruneTreeModel tree, bool keepBranch)
+        => Directory.Exists(tree.Path)
+            && tree.AtRisk is { } confirmed
+            && confirmed.SameAs(ForcedRemoval.Read(tree.Path, keepBranch))
+                ? null
+                : $"{tree.Repo} in {tree.Grove} changed after you confirmed, so it was not pruned.";
+
     /// <summary>Removes one tree's worktree (and its branch, unless --keep-branch) and records
     /// the undo entry. Returns false when git refused, leaving the tree in place.</summary>
     private static bool RemoveTree(
@@ -665,17 +705,48 @@ internal static class PruneCommands
             }
         }
 
-        if (tree.Reason != "missing" && Directory.Exists(tree.Path))
+        string? saved = null;
+        if (tree.Forced)
         {
-            GitResult remove = GitCli.WorktreeRemove(repoRoot, tree.Path);
-            if (remove.ExitCode != 0)
+            // AC-P9: without a snapshot, the tree stays.
+            try
             {
-                warnings.Add($"Could not remove {tree.Path}: {GitCli.ErrorLine(remove.StdErr)}");
+                saved = repo is null
+                    ? throw new ArbException("repo-missing", $"repository '{tree.Repo}' is not registered", string.Empty, 7)
+                    : ForcedRemoval.Save(repoRoot, tree.Path);
+            }
+            catch (ArbException error)
+            {
+                warnings.Add($"{tree.Path} was not removed, because its work could not be saved first: {error.Message}");
                 return false;
             }
         }
 
-        if (!keepBranch
+        if (tree.Reason != "missing" && Directory.Exists(tree.Path))
+        {
+            GitResult remove = tree.Forced
+                ? GitCli.RunToEnd(repoRoot, "worktree", "remove", "--force", tree.Path)
+                : GitCli.WorktreeRemove(repoRoot, tree.Path);
+            if (remove.ExitCode != 0)
+            {
+                // git may have deleted some files already, so the snapshot stays.
+                string kept = saved is null ? string.Empty : $". A copy of its work is in {saved}.";
+                warnings.Add($"Could not remove {tree.Path}: {GitCli.ErrorLine(remove.StdErr)}{kept}");
+                return false;
+            }
+        }
+
+        if (tree.Forced)
+        {
+            // git branch -d would refuse; the snapshot keeps the commits.
+            if (!keepBranch
+                && !tree.Branch.StartsWith("HEAD", StringComparison.Ordinal)
+                && GitCli.DeleteBranch(repoRoot, tree.Branch) is { ExitCode: not 0 } failed)
+            {
+                warnings.Add($"Worktree {tree.Path} was removed, but branch {tree.Branch} was kept: {GitCli.ErrorLine(failed.StdErr)}");
+            }
+        }
+        else if (!keepBranch
             && repoRoot != tree.Path
             && tree.Branch.Length > 0
             && !tree.Branch.StartsWith("HEAD", StringComparison.Ordinal))
@@ -696,6 +767,7 @@ internal static class PruneCommands
             Branch = tree.Branch,
             RepoRoot = repo?.Path,
             Commit = commit,
+            Saved = saved,
         });
         return true;
     }
@@ -758,7 +830,9 @@ internal static class PruneCommands
             OutputWriter.WriteMessage(header, options.Quiet);
             foreach (PruneTreeModel tree in group)
             {
-                string reason = tree.Reason.Length > 0 ? tree.Reason : "selected manually";
+                string reason = tree.Forced
+                    ? $"forced, {tree.LockWhy}"
+                    : tree.Reason.Length > 0 ? tree.Reason : "selected manually";
                 OutputWriter.WriteMessage($"  {tree.Repo} ({reason}) {tree.Path}", options.Quiet);
             }
         }
@@ -770,6 +844,7 @@ internal static class PruneCommands
         CliOptions options,
         bool apply,
         bool interactive,
+        bool undoable,
         List<PruneCandidate> candidates,
         List<string> removed,
         List<PruneSkipped> skipped,
@@ -797,6 +872,11 @@ internal static class PruneCommands
             foreach (string path in removed)
             {
                 OutputWriter.WriteMessage($"Removed: {path}", options.Quiet);
+            }
+
+            if (undoable)
+            {
+                OutputWriter.WriteMessage("arb undo brings back the forced trees with their uncommitted files.", options.Quiet);
             }
 
             if (removed.Count == 0 && skipped.Count == 0)

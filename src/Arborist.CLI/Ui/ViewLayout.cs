@@ -155,15 +155,24 @@ internal sealed class ViewLayout
         return new ZStack(Border(title, body), Popup());
     }
 
-    /// <summary>A framed text-only view (the confirm step), wrapped to the terminal width.</summary>
-    public Visual Message(string title, IReadOnlyList<string> paragraphs)
-        => Border(
-            title,
-            Text(() => paragraphs
-                .SelectMany((p, i) => i > 0 && Roomy
-                    ? [string.Empty, .. Wrap(p, Width)]
-                    : Wrap(p, Width))
-                .ToList()));
+    /// <summary>A framed text-only view (the confirm step), wrapped to the terminal width. What
+    /// does not fit is cut off at the end, and the last line says so.</summary>
+    public Visual Message(string title, Func<IReadOnlyList<string>> paragraphs)
+    {
+        List<string> Lines()
+        {
+            List<string> lines = [.. paragraphs().SelectMany((p, i) => i > 0 && Roomy
+                ? [string.Empty, .. Wrap(p, Width)]
+                : Wrap(p, Width))];
+            int max = Math.Max(1, _rows.Value - Chrome);
+            return lines.Count <= max || max < 2
+                ? Limit(lines, max)
+                : [.. lines[..(max - 1)], TrimEnd("… enlarge the window to see the rest", Width)];
+        }
+
+        // The stack carries the border's margin, which a computed visual ignores.
+        return Border(title, new VStack(Text(Lines)));
+    }
 
     private Visual Popup()
     {

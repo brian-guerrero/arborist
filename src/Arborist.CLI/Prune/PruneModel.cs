@@ -42,6 +42,12 @@ internal sealed class PruneTreeModel
     /// <summary>How to unlock the tree, phrased for the review screen; empty when there is none.</summary>
     public required string UnlockHint { get; init; }
 
+    /// <summary>Set in the review when the user forces a locked tree (AC-P8).</summary>
+    public bool Forced { get; set; }
+
+    /// <summary>What the user confirmed to lose with a forced tree.</summary>
+    public WorkAtRisk? AtRisk { get; set; }
+
     /// <summary>True when the tree is an auto-detected prune candidate.</summary>
     public bool Candidate => Reason.Length > 0;
 

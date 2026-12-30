@@ -125,8 +125,8 @@ Grove keys are flexible: letters, digits, `.`, `_`, `-` all work, and matching i
 | `arb open [grove]` | Open the grove in your IDE (`--ide`, `--herdr`) |
 | `arb sync [grove]` | Fetch + fast-forward every tree; never rewrites history, never pushes |
 | `arb rebase [grove]` | Rebase each tree onto its default branch (`--continue`, `--abort`) |
-| `arb prune` | Remove finished groves — dry run by default (`--apply`, `--keep-branch`, `--older-than`) |
-| `arb undo` | Restore the trees removed by the most recent prune |
+| `arb prune` | Remove finished groves — dry run by default (`--apply`, `--keep-branch`, `--older-than`); in the review, `f` forces a tree with uncommitted or unpushed work |
+| `arb undo` | Restore the trees removed by the most recent prune, with the uncommitted files of forced ones |
 | `arb prompt` | Short shell-prompt segment, e.g. `t-90 ↑2 ●1` |
 | `arb doctor` | Check git version, providers, shell integration, skill freshness |
 | `arb skill install\|update\|uninstall` | Manage the bundled Claude skill (`--project` for the repo) |
